@@ -8,7 +8,7 @@ name = "vibekill"
 version = "0.1.0"
 description = "Kills the vibe before your diff kills production. Offline agentic code review for AI-generated PRs."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 # SPDX expression, not the deprecated TOML table form. The matching
 # "License :: OSI Approved" classifier is deliberately absent: PyPI derives the
 # licence from this field now and the classifier form is on its way out.
@@ -28,9 +28,8 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Security",
 ]
@@ -44,20 +43,20 @@ dependencies = [
     "uvicorn[standard]>=0.30,<1.0",
     "jinja2>=3.1,<4.0",         # HTML report template
     "typer>=0.12,<1.0",         # CLI
+    "ruff>=0.6",                # Python code errors; a small compiled binary
+    "bandit>=1.7",              # Python security checks; pure Python
+    # Runs vibekill's own rules (src/vibekill/rules). About 280 MB installed. 1.189 is the
+    # first release that installs next to fastapi; older ones pin an older opentelemetry.
+    "semgrep>=1.189,<2.0",
 ]
 
 [project.optional-dependencies]
-# Deterministic analysers. Optional on purpose: vibekill degrades gracefully when
-# they are absent, which is the normal case in a locked-down environment.
-analysers = [
-    "ruff>=0.6",
-    "bandit>=1.7",
-    "semgrep>=1.80",
-]
+# ruff, bandit and semgrep now come with vibekill. This extra is kept, empty, so that
+# existing `pip install "vibekill[analysers]"` commands keep working.
+analysers = []
 ui = ["streamlit>=1.36,<2.0"]
 dev = [
     "pytest>=8",
-    "ruff>=0.6",
 ]
 
 [project.scripts]
@@ -71,14 +70,17 @@ where = ["src"]
 # The HTML report template is loaded from disk at render time, so it must ship
 # inside the wheel. Without this the report crashes on a pip-installed copy while
 # working fine from a source checkout.
-vibekill = ["report/*.html"]
+vibekill = ["report/*.html", "report/*.svg", "rules/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["uses_semgrep: runs the real semgrep (about three seconds per run)"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+# Test cases for the semgrep rules. They are deliberately bad code that semgrep scans.
+extend-exclude = ["tests/semgrep"]
+target-version = "py313"
 src = ["src", "tests"]
 
 [tool.ruff.lint]

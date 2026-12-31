@@ -1,0 +1,39 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A Protocol that nothing inherits from, for a single implementation.
+
+expected_signals = ["single_implementation:app/mailer.py"]
+
+[case]
+synthetic = true
+title = "Send welcome email on signup"
+body = "Sends the welcome email."
+
+[base]
+"app/__init__.py" = '''
+'''
+
+[head]
+"app/signup.py" = '''
+from app.mailer import SmtpMailer
+
+
+def signup(email):
+    SmtpMailer().send(email, "welcome")
+    return True
+'''
+"app/mailer.py" = '''
+from typing import Protocol
+
+
+class Mailer(Protocol):
+    def send(self, to, body): ...
+
+
+class SmtpMailer:
+    def send(self, to, body):
+        return (to, body)
+'''
+
+[expected]
+"app/signup.py" = "CORE"
+"app/mailer.py" = "CORE"

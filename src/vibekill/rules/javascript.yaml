@@ -1,0 +1,92 @@
+# Starter rules for JavaScript and TypeScript, which otherwise only get text-pattern checks.
+# Test cases live in tests/semgrep/javascript.js ("ruleid" must match, "ok" must not).
+rules:
+  - id: vibekill-js-eval
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: eval and new Function run text as code, so text that comes from outside can run anything.
+    metadata:
+      category: security
+      shortDescription: Runs code built from text
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: new Function(..., $X)
+      - pattern-not: eval("...")
+      - pattern-not: new Function("...")
+
+  - id: vibekill-js-unsafe-html
+    languages: [javascript, typescript]
+    # INFO, not WARNING: UI libraries assign to innerHTML all the time, usually with text they
+    # have cleaned. Real-world scans showed it is too common to ask for a closer look.
+    severity: INFO
+    message: Putting text into a page as HTML lets script in that text run. If any of it comes from a user, use textContent.
+    metadata:
+      category: security
+      shortDescription: Unescaped text put into the page
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $X
+          - pattern: $EL.outerHTML = $X
+          - pattern: document.write($X)
+          - pattern: |
+              <$TAG dangerouslySetInnerHTML={{__html: $X}} />
+      - pattern-not: $EL.innerHTML = "..."
+      - pattern-not: $EL.outerHTML = "..."
+      - pattern-not: document.write("...")
+      - pattern-not: |
+          <$TAG dangerouslySetInnerHTML={{__html: "..."}} />
+
+  - id: vibekill-js-shell-command-from-text
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A system command is built by joining text. If any part comes from a user they can run other commands. Use execFile with a list of arguments.
+    metadata:
+      category: security
+      shortDescription: System command built from text
+    pattern-either:
+      - pattern: exec(`...${$X}...`, ...)
+      - pattern: exec("..." + $X, ...)
+      - pattern: $CP.exec(`...${$X}...`, ...)
+      - pattern: $CP.exec("..." + $X, ...)
+      - pattern: $CP.execSync(`...${$X}...`, ...)
+      - pattern: $CP.execSync("..." + $X, ...)
+
+  - id: vibekill-js-tls-check-disabled
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Certificate checking is turned off for the whole process, so anyone on the network can read or change the traffic.
+    metadata:
+      category: security
+      shortDescription: Connection security check switched off
+    pattern-either:
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0
+
+  - id: vibekill-js-sql-built-from-text
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A database query is built by putting values into text. If any value comes from a user they can change the query. Pass values as parameters.
+    metadata:
+      category: security
+      shortDescription: Database query built from text
+    pattern-either:
+      - pattern: $DB.query(`...${$X}...`, ...)
+      - pattern: $DB.query("..." + $X, ...)
+      - pattern: $DB.execute(`...${$X}...`, ...)
+      - pattern: $DB.execute("..." + $X, ...)
+
+  - id: vibekill-js-token-in-local-storage
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Anything in localStorage can be read by any script on the page, so a single injected script can steal the token. An HttpOnly cookie is safer.
+    metadata:
+      category: security
+      shortDescription: Login token kept where page scripts can read it
+    patterns:
+      - pattern-either:
+          - pattern: localStorage.setItem($K, ...)
+          - pattern: window.localStorage.setItem($K, ...)
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)^['"`].*(token|jwt|session|auth).*['"`]$

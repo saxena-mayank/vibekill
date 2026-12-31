@@ -55,13 +55,17 @@ Important fields:
 | `head` | `HEAD` | Head ref |
 | `include_uncommitted` | `false` | Review staged, unstaged, and untracked text files |
 | `mode` | `airgapped` | `airgapped` or `github` |
-| `provider` | config | `auto`, `none`, `ollama`, or `openai` |
+| `provider` | config | `auto`, `none`, `ollama`, `openai`, `anthropic`, or `bedrock` |
 | `model` | config | Model name at the configured endpoint |
 | `llm_base_url` | config | Ollama or OpenAI-compatible endpoint |
 | `fail_on` | `blocker` | Verdict threshold |
 
 The response follows `vibekill/review/v1`. It includes the verdict, findings,
-agent and analyzer status, policy, and coverage.
+agent and analyzer status, policy (including which model ran and whether the diff left the
+machine), coverage, and a `comprehension` section with the file groups, signals and questions.
+The API has no field for the PR title or description, so that section uses commit subjects
+as the only intent; use the CLI or the UI to pass `--pr-title`, `--pr-body-file` or
+`--intent-file`.
 
 ## Reports
 
@@ -87,7 +91,7 @@ one `ReviewResult` several ways.
 ## GitHub PR source
 
 ```bash
-export GITHUB_TOKEN=github_pat_...   # required for private repositories
+export GITHUB_TOKEN=github_pat_...   # a github.com token; required for private repositories
 curl -X POST http://127.0.0.1:8000/reviews \
   -H 'Content-Type: application/json' \
   -d '{
@@ -99,7 +103,9 @@ curl -X POST http://127.0.0.1:8000/reviews \
 ```
 
 A fine-grained read-only token with **Contents** and **Pull requests** access is
-enough. GitHub mode is fetch-only in v0.1; it does not post review comments.
+enough. GitHub mode is fetch-only in v0.1; it does not post review comments. For a GitHub
+Enterprise server, start the API with `VIBEKILL_GITHUB__API_URL=https://HOST/api/v3` and
+`GH_ENTERPRISE_TOKEN`; a token is only sent to the server it was made for.
 
 The socket guard remains active and allowlists the GitHub API plus the configured
 model endpoint. A remote model URL is therefore explicit code egress; use a

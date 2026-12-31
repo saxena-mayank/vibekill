@@ -73,17 +73,42 @@ If the endpoint is not loopback, add its hostname to `allow_hosts` in
 `vibekill.toml`. A remote model means source excerpts leave the machine.
 
 ## Semgrep is skipped
+The report says why. Common reasons:
 
-Air-gapped mode refuses `semgrep --config auto`, because it contacts the Semgrep
-registry. Download rules on a connected machine, copy them into the environment,
-and configure a local path:
+- **"no Python, JavaScript or TypeScript files changed"**: vibekill's own rules cover only
+  those languages, so a documentation-only change skips semgrep. This is normal.
+- **"semgrep is not installed"**: it comes with vibekill, so reinstall into a clean
+  virtualenv: `pip install -e .`
+- **"no local rules configured"**: you set `semgrep_bundled_rules = false` and gave no
+  `semgrep_configs`. Air-gapped mode refuses `semgrep --config auto`, because it contacts
+  the Semgrep registry.
 
+To add your own rules, put them in a local folder. They run alongside vibekill's:
 ```toml
 [tools]
 semgrep_configs = ["/opt/vibekill-rules"]
 ```
+A failing tool never stops the built-in checks; the report names the one that failed.
 
-Ruff, Bandit, and Semgrep are optional. Missing tools never stop built-in checks.
+## The AI review did not run
+
+The report's "2. AI review" section says why. The usual reasons:
+
+- **"No answer from HOST (timed out…)"**: the model host did not answer vibekill's check
+  within 15 seconds. Nothing was sent to it. Check the URL and that the host is reachable
+  from this machine.
+- **"HOST is not in allow_hosts"**: a model outside this machine must be allowed by the
+  operator (`VIBEKILL_ALLOW_HOSTS` or the base branch's `vibekill.toml`). The Streamlit form
+  allows the host you typed.
+- **"Every AI reviewer failed with the same error"**: the provider refused each call. The
+  message is the provider's own, for example a rate limit (429) or an unknown deployment name.
+- **"Certificate not trusted"**: see the next section.
+
+## CERTIFICATE_VERIFY_FAILED
+
+vibekill trusts the operating system's certificate store, as `curl` and `git` do. If your
+company's own certificate authority is not installed on this machine, ask your administrator
+for its `.pem` file and start vibekill with `SSL_CERT_FILE=/path/to/ca.pem`.
 
 ## Reports cannot be written
 
@@ -98,7 +123,9 @@ This is required for Docker when `/repo` is mounted `:ro`.
 
 ## GitHub returns 401, 403, or rate-limit errors
 
-Set `GITHUB_TOKEN` (or `VIBEKILL_GITHUB__TOKEN`). For a fine-grained token,
+Set `GITHUB_TOKEN` for github.com, or `GH_ENTERPRISE_TOKEN` for a GitHub Enterprise server
+(`VIBEKILL_GITHUB__TOKEN` is sent to whichever server the review uses). A token only works on
+the server that made it. For a fine-grained token,
 read-only **Contents** and **Pull requests** access is enough.
 
 ```bash
@@ -123,11 +150,11 @@ Deterministic findings are also limited to changed lines by default. Set
 Bundle filenames include their Python ABI and platform, for example:
 
 ```
-vibekill-0.1.0-offline-py312-linux-x86_64.tar.gz
+vibekill-0.1.0-offline-py313-linux-x86_64.tar.gz
 ```
 
 Use a bundle matching the target's Python major/minor, OS, and architecture.
-Compiled wheels are not portable between Python 3.11, 3.12, and 3.13. Build a
+Compiled wheels are not portable between Python versions. Build a
 matching bundle on a connected machine with `make bundle` when needed.
 
 ## Still stuck?

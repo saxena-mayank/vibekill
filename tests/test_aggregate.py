@@ -254,3 +254,26 @@ def test_unrelated_nearby_tool_finding_does_not_corroborate_model_blocker():
 
     assert model_result.severity is Severity.MAJOR
     assert model_result.corroborated_by == []
+
+
+def _two(a_quote: str, b_quote: str, *, b_line: int = 10):
+    from vibekill.aggregate import _same_defect
+
+    a = Finding(title="Possible hardcoded credential", body="", category=Category.SECURITY, severity=Severity.INFO,
+                path="t.py", line=10, evidence=a_quote, source="heuristic", agent="heuristics")
+    b = Finding(title="B106: Possible hardcoded password", body="", category=Category.SECURITY, severity=Severity.INFO,
+                path="t.py", line=b_line, evidence=b_quote, source="tool", agent="bandit")
+    return _same_defect(a, b)
+
+
+def test_a_one_line_quote_inside_a_longer_quote_is_the_same_code():
+    line = 'account_id="account-1", provider="google", encrypted_token="encrypted-token"'
+    assert _two(line, f"789  AccountIntegrate(\n790      {line}\n791  )")
+
+
+def test_short_quotes_inside_longer_ones_are_not_assumed_to_match():
+    assert not _two("x = 1", "x = 1\ny = x = 1")
+
+
+def test_unrelated_quotes_are_still_different_code():
+    assert not _two("password = 'hunter2-secret'", "api_key = 'abcdef-123456-xyz'")

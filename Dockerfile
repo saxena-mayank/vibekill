@@ -15,7 +15,7 @@
 # its hostname. Host networking also exposes analyser subprocesses and is not
 # equivalent to `--network none`.
 
-FROM python:3.12-slim AS builder
+FROM python:3.13-slim AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -33,7 +33,7 @@ COPY src/ ./src/
 RUN /opt/venv/bin/pip install -q --no-deps .
 
 
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # git is required: the local source adapter shells out to it.
 RUN apt-get update \

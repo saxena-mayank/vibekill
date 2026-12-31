@@ -1,0 +1,34 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# Lock files that changed as a side effect.
+
+expected_signals = []
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"package-lock.json" = '''
+{"v": 1}
+'''
+"uv.lock" = '''
+version = 1
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"package-lock.json" = '''
+{"v": 2}
+'''
+"uv.lock" = '''
+version = 2
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"package-lock.json" = "INCIDENTAL"
+"uv.lock" = "INCIDENTAL"

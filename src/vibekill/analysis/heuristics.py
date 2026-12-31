@@ -31,6 +31,8 @@ from ..models import Category, FileDiff, Finding, ReviewContext, Severity
 MAX_FUNCTION_LINES = 60
 MAX_NESTING_DEPTH = 5
 MAX_PARAMETERS = 6
+# A long function is only the PR's concern if the PR added a real part of it.
+MIN_LINES_ADDED_TO_LONG_FUNCTION = 10
 DUPLICATE_WINDOW_LINES = 6
 MIN_DUPLICATE_TOKENS = 40
 HIGH_COMMENT_RATIO = 0.55
@@ -301,14 +303,21 @@ def check_duplicate_blocks(file_diff: FileDiff, _context: ReviewContext) -> list
         if digest in seen and digest not in reported:
             reported.add(digest)
             first_line, current_line = seen[digest], window[0][0]
+            last = findings[-1] if findings else None
+            if last is not None and current_line is not None and last.end_line is not None \
+                    and current_line <= last.end_line + 1:
+                # The window slid along the same copied block: grow that finding instead.
+                last.end_line = window[-1][0]
+                seen.setdefault(digest, window[0][0] or 0)
+                continue
             findings.append(
                 _finding(
                     file_diff,
                     rule="redundancy.duplicate_block",
                     title=f"Duplicated block, also at line {first_line}",
                     body=(
-                        f"These {DUPLICATE_WINDOW_LINES} lines repeat the block starting at line "
-                        f"{first_line} (ignoring whitespace and literals). Two copies means two "
+                        f"This block repeats the code starting at line {first_line} "
+                        "(ignoring whitespace and literals). Two copies means two "
                         "places to fix when the logic changes, and one of them will be missed."
                     ),
                     category=Category.REDUNDANCY,
@@ -524,7 +533,9 @@ def _python_function_shape(file_diff: FileDiff, tree: ast.AST, changed: set[int]
             continue
 
         length = (node.end_lineno or node.lineno) - node.lineno + 1
-        if length > MAX_FUNCTION_LINES:
+        added = sum(1 for line in changed if node.lineno <= line <= (node.end_lineno or node.lineno))
+        grew_a_lot = added >= MIN_LINES_ADDED_TO_LONG_FUNCTION or added * 4 >= length
+        if length > MAX_FUNCTION_LINES and grew_a_lot:
             findings.append(
                 _finding(
                     file_diff,
@@ -532,8 +543,9 @@ def _python_function_shape(file_diff: FileDiff, tree: ast.AST, changed: set[int]
                     title=f"`{node.name}` is {length} lines long",
                     body=(
                         f"`{node.name}` spans {length} lines, past the {MAX_FUNCTION_LINES}-line "
-                        "threshold. Long functions are hard to test in isolation, which usually "
-                        "means they end up tested only through their callers."
+                        f"threshold, and this PR added {added} of them. Long functions are hard to "
+                        "test in isolation, which usually means they end up tested only through "
+                        "their callers."
                     ),
                     category=Category.COMPLEXITY,
                     severity=Severity.MINOR,
@@ -545,7 +557,8 @@ def _python_function_shape(file_diff: FileDiff, tree: ast.AST, changed: set[int]
             )
 
         depth = _max_nesting(node)
-        if depth > MAX_NESTING_DEPTH:
+        deep = _deep_ranges(node)
+        if depth > MAX_NESTING_DEPTH and any(s <= line <= e for s, e in deep for line in changed):
             findings.append(
                 _finding(
                     file_diff,
@@ -566,7 +579,9 @@ def _python_function_shape(file_diff: FileDiff, tree: ast.AST, changed: set[int]
         args = node.args
         names = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
         positional = [n for n in names if n not in ("self", "cls")]
-        if len(positional) > MAX_PARAMETERS:
+        signature = range(node.lineno, max(node.body[0].lineno, node.lineno + 1))
+        signature_changed = any(line in changed for line in signature)
+        if len(positional) > MAX_PARAMETERS and signature_changed:
             findings.append(
                 _finding(
                     file_diff,
@@ -593,7 +608,7 @@ def _python_function_shape(file_diff: FileDiff, tree: ast.AST, changed: set[int]
             for n in positional
             if n not in used and not n.startswith("_") and not _is_abstract(node)
         ]
-        if unused and len(unused) < len(positional):
+        if unused and len(unused) < len(positional) and signature_changed:
             findings.append(
                 _finding(
                     file_diff,
@@ -634,6 +649,33 @@ def _max_nesting(node: ast.AST, depth: int = 0) -> int:
         child_depth = depth + 1 if isinstance(child, nesting_nodes) else depth
         best = max(best, _max_nesting(child, child_depth))
     return best
+
+
+def _deep_ranges(node: ast.AST, depth: int = 0) -> list[tuple[int, int]]:
+    """Line ranges of the statements that sit deeper than MAX_NESTING_DEPTH."""
+    nesting_nodes = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+    found: list[tuple[int, int]] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        child_depth = depth + 1 if isinstance(child, nesting_nodes) else depth
+        if child_depth > MAX_NESTING_DEPTH and isinstance(child, nesting_nodes):
+            found.append((child.lineno, child.end_lineno or child.lineno))
+        found += _deep_ranges(child, child_depth)
+    return found
+
+
+def _weak_reason(test: ast.expr) -> str:
+    """Why an assertion is true for almost any value, or "" if it checks something real."""
+    if isinstance(test, ast.Constant) and test.value:
+        return "asserts a constant that is always true"
+    if isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.IsNot):
+        comparators = test.comparators
+        if comparators and isinstance(comparators[0], ast.Constant) and comparators[0].value is None:
+            return "only checks the result is not None"
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and test.func.id == "isinstance":
+        return "only checks the result's type"
+    return ""
 
 
 def _python_test_quality(file_diff: FileDiff, tree: ast.AST, changed: set[int]) -> list[Finding]:
@@ -686,32 +728,35 @@ def _python_test_quality(file_diff: FileDiff, tree: ast.AST, changed: set[int]) 
             )
             continue
 
-        # Assertions that are true for almost any value.
-        for assertion in asserts:
-            test = assertion.test
-            weak_reason = ""
-            if isinstance(test, ast.Constant) and test.value:
-                weak_reason = "asserts a constant that is always true"
-            elif isinstance(test, ast.Compare) and isinstance(test.ops[0], (ast.IsNot,)):
-                comparators = test.comparators
-                if comparators and isinstance(comparators[0], ast.Constant) and comparators[0].value is None:
-                    weak_reason = "only checks the result is not None"
-            elif isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and test.func.id == "isinstance":
-                weak_reason = "only checks the result's type"
-            if weak_reason:
-                findings.append(
-                    _finding(
-                        file_diff,
-                        rule="testing.weak_assertion",
-                        title=f"Weak assertion in `{node.name}`",
-                        body=(
-                            f"This assertion {weak_reason}, so it would still pass if the value "
-                            "were wrong in every way that matters. Pin down the expected value."
-                        ),
-                        category=Category.TESTING,
-                        severity=Severity.MINOR,
-                        line=assertion.lineno,
-                        confidence=0.85,
-                    )
-                )
+        # `assert x is not None` before using x is normal, so a test is only weak when
+        # every assertion is of this kind and nothing else checks a value.
+        weak = [(a, _weak_reason(a.test)) for a in asserts]
+        has_real_check = bool(assert_calls or raises_ctx) or any(not reason for _, reason in weak)
+        if has_real_check or not weak:
+            continue
+        first = weak[0][0]
+        reasons = list(dict.fromkeys(reason for _, reason in weak))
+        if len(weak) == 1:
+            body = (
+                f"The only assertion in this test {reasons[0]}, so it would still pass if the value "
+                "were wrong in every way that matters. Pin down the expected value."
+            )
+        else:
+            body = (
+                f"Every assertion in this test ({len(weak)} of them) is of this kind: "
+                f"{'; '.join(reasons)}. The test would still pass if the value were wrong in every "
+                "way that matters. Pin down the expected value."
+            )
+        findings.append(
+            _finding(
+                file_diff,
+                rule="testing.weak_assertion",
+                title=f"Weak assertion in `{node.name}`",
+                body=body,
+                category=Category.TESTING,
+                severity=Severity.MINOR,
+                line=first.lineno,
+                confidence=0.85,
+            )
+        )
     return findings

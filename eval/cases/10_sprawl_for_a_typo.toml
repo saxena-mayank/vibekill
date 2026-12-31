@@ -1,0 +1,48 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A one-line message fix that grew four unrelated additions.
+
+expected_signals = ["isolated_file:app/logging_config.py", "isolated_file:app/cache.py", "isolated_file:utils/strings.py"]
+
+[case]
+synthetic = true
+title = "Fix typo in error message"
+body = "Corrects a spelling mistake."
+
+[base]
+"app/errors.py" = '''
+MESSAGE = "Somthing went wrong"
+'''
+
+[head]
+"app/errors.py" = '''
+MESSAGE = "Something went wrong"
+'''
+"app/logging_config.py" = '''
+import logging
+
+
+def setup():
+    logging.basicConfig(level=logging.INFO)
+'''
+"app/cache.py" = '''
+_store = {}
+
+
+def get(key):
+    return _store.get(key)
+'''
+"tests/test_cache.py" = '''
+def test_cache():
+    assert True
+'''
+"utils/strings.py" = '''
+def shout(text):
+    return text.upper()
+'''
+
+[expected]
+"app/errors.py" = "CORE"
+"app/logging_config.py" = "UNTRACED"
+"app/cache.py" = "UNTRACED"
+"tests/test_cache.py" = "UNTRACED"
+"utils/strings.py" = "UNTRACED"

@@ -17,6 +17,7 @@ Design notes:
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 from datetime import UTC, datetime
@@ -25,6 +26,8 @@ from typing import Any
 
 from .._version import __version__ as VERSION
 from ..models import ReviewResult, Severity, Verdict
+from .guidance import CHECKS_INTRO, review_view, status_text
+from .scope_report import render_pr_comment, scope_view
 
 VERDICT_LABELS = {
     Verdict.REQUEST_CHANGES: "Changes requested",
@@ -32,12 +35,13 @@ VERDICT_LABELS = {
     Verdict.APPROVE: "No blocking issues",
 }
 
-SEVERITY_ICONS = {
-    Severity.BLOCKER: "🛑",
-    Severity.MAJOR: "⚠️",
-    Severity.MINOR: "•",
-    Severity.INFO: "·",
-}
+# Inline, so the report shows its icon with no network.
+_ICON = base64.b64encode((Path(__file__).parent / "icon.svg").read_bytes()).decode("ascii")
+
+
+def _model_line(result: ReviewResult) -> str:
+    """Which model ran and whether the diff left the machine. Every report shows it."""
+    return result.policy.get("model", {}).get("line", "Model: none, no data left this machine")
 
 
 def _mode_label(result: ReviewResult) -> str:
@@ -54,97 +58,75 @@ def _mode_label(result: ReviewResult) -> str:
 
 
 def render_markdown(result: ReviewResult) -> str:
-    """Terminal- and CI-friendly report. Also used as the GitHub review body."""
+    """Terminal- and CI-friendly report: automatic checks, then the AI review, then the verdict."""
     meta = result.context.meta
-    counts = result.counts()
-    out: list[str] = []
-
+    steps = review_view(result)
     title = _one_line(meta.title or f"{meta.base_ref} → {meta.head_ref}")
-    out.append(f"# Review: {title}")
-    out.append("")
     scope = f"`{meta.root}` · `{meta.base_ref}` → `{meta.head_ref}`"
     if meta.pr_number:
         scope += f" · PR #{meta.pr_number}"
-    out.append(scope)
-    out.append("")
-    out.append(
-        f"**{VERDICT_LABELS[result.verdict]}** · {_mode_label(result)} · "
-        f"{len(result.context.files)} file(s), +{result.context.additions}/-{result.context.deletions} · "
-        f"{result.duration_s:.1f}s"
-    )
-    out.append("")
-    out.append(
-        f"| blocker | major | minor | info |\n|---|---|---|---|\n"
-        f"| {counts['blocker']} | {counts['major']} | {counts['minor']} | {counts['info']} |"
-    )
-    out.append("")
-
-    if result.dropped_unverified or result.deduped or result.suppressed:
-        out.append(
-            f"_{result.dropped_unverified} finding(s) discarded as unverifiable, "
-            f"{result.deduped} merged as duplicates, {result.suppressed} below the "
-            f"confidence floor._"
-        )
-        out.append("")
-
+    out = [
+        f"# Review: {title}", "", scope, "",
+        f"{_mode_label(result)} · {len(result.context.files)} file(s), "
+        f"+{result.context.additions}/-{result.context.deletions} · {result.duration_s:.1f}s", "",
+        _model_line(result), "",
+    ]
     for warning in result.warnings:
-        out.append(f"> **Note:** {warning}")
-        out.append("")
+        out += [f"> **Note:** {warning}", ""]
 
-    if result.findings:
-        out.append("## Findings")
-        out.append("")
-        for path, findings in result.iter_grouped_by_file():
-            out.append(f"### `{path}`")
-            out.append("")
-            for finding in findings:
-                icon = SEVERITY_ICONS[finding.severity]
-                location = f":{finding.line}" if finding.line else ""
-                out.append(f"#### {icon} {finding.title} `{finding.severity.value}`{location}")
-                out.append("")
-                out.append(finding.body)
-                out.append("")
-                if finding.evidence:
-                    out.extend(_markdown_code_block(finding.evidence))
-                    out.append("")
-                if finding.suggestion:
-                    out.append(f"**Fix:** {finding.suggestion}")
-                    out.append("")
-                details = [
-                    finding.category.value,
-                    f"via {finding.agent}",
-                    f"confidence {finding.confidence:.2f}",
-                ]
-                if finding.rule_id:
-                    details.append(f"`{finding.rule_id}`")
-                if finding.corroborated_by:
-                    details.append("corroborated by " + ", ".join(html.escape(s) for s in finding.corroborated_by))
-                out.append("<sub>" + " · ".join(html.escape(d) for d in details) + "</sub>")
-                out.append("")
+    checks = steps["checks"]
+    out += ["## 1. Automatic checks", "", CHECKS_INTRO, "",
+            "| Check | Looks for | Result |", "|---|---|---|"]
+    out += [f"| {t['label']} | {_cell(t['looks_for'])} | {_cell(status_text(t))} |" for t in checks["tools"]]
+    out += ["", f"**Automatic checks: {checks['verdict_label']}** · {checks['summary']}", ""]
+    out += _markdown_cards(checks["cards"])
+
+    ai = steps["ai"]
+    out += ["## 2. AI review", "", f"{ai['model_line']}.", ""]
+    if ai["ran"]:
+        out += ["| Reviewer | Result |", "|---|---|"]
+        out += [f"| {a['label']} | {_cell(status_text(a))} |" for a in ai["agents"]]
+        out += ["", f"**AI review: {ai['verdict_label']}** · {ai['summary']}", ""]
+        out += _markdown_cards(ai["cards"])
     else:
-        out.append("## Findings")
-        out.append("")
-        out.append("Nothing flagged in the reviewed scope.")
-        out.append("")
+        out += [ai["not_run_reason"], ""]
 
-    out.append("## Agents")
-    out.append("")
-    out.append("| Agent | Status | Findings | Time | Summary |")
-    out.append("|---|---|---|---|---|")
-    for agent in result.agent_results:
-        status = "failed" if agent.error else ("skipped" if agent.skipped_reason else "ok")
-        note = _one_line(agent.error or agent.skipped_reason or agent.summary or "").replace(
-            "|", "\\|"
-        )
-        out.append(
-            f"| {agent.name} | {status} | {len(agent.findings)} | {agent.duration_s:.1f}s | {note[:160]} |"
-        )
-    out.append("")
-    out.append(
-        f"<sub>vibekill {VERSION} · analysers: "
-        f"{', '.join(result.tools_used) or 'none'} · advisory only</sub>"
-    )
+    overall = steps["overall"]
+    counts = result.counts()
+    out += [
+        "## 3. Overall verdict", "",
+        f"**{overall['verdict_label']}** · changes are requested at: {result.policy.get('fail_on', 'blocker')}", "",
+        overall["reason"], "",
+    ]
+    out += [f"> {c}" for c in overall["caveats"]] + ([""] if overall["caveats"] else [])
+    out += [
+        f"<sub>{counts['blocker']} blocker, {counts['major']} major, {counts['minor']} minor, "
+        f"{counts['info']} info · {result.dropped_unverified} AI finding(s) dropped because their quote "
+        f"didn't match · {result.deduped} duplicate(s) merged · vibekill {VERSION} · advisory only</sub>",
+    ]
     return "\n".join(out)
+
+
+def _markdown_cards(cards) -> list[str]:
+    out: list[str] = []
+    for c in cards:
+        out.append(f"### {c.action_label}: {_one_line(c.title)}")
+        out.append("")
+        if c.path:
+            out += [f"`{c.path}{':' + str(c.line) if c.line else ''}`", ""]
+        out += [f"**What it means:** {c.what}", ""]
+        if c.evidence:
+            out += [*_markdown_code_block(c.evidence), ""]
+        if c.suggestion:
+            out += [f"**Suggested fix:** {c.suggestion}", ""]
+        out += [f"**Fine to let go if** {c.let_go_if}", ""]
+        note = f"Found by {c.found_by}." + (f" {c.trust}" if c.trust else "") + (f" Detail: {c.detail}" if c.detail else "")
+        out += [f"<sub>{html.escape(_one_line(note))}</sub>", ""]
+    return out
+
+
+def _cell(text: str) -> str:
+    return _one_line(text).replace("|", "\\|")[:200]
 
 
 def _one_line(text: str) -> str:
@@ -164,7 +146,8 @@ def _markdown_code_block(text: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
-def render_html(result: ReviewResult) -> str:
+def render_html(result: ReviewResult, *, scope_only: bool = False) -> str:
+    """The self-contained HTML report. `scope_only` keeps just "What changed and why"."""
     from jinja2 import Environment, FileSystemLoader, select_autoescape
 
     env = Environment(
@@ -175,22 +158,6 @@ def render_html(result: ReviewResult) -> str:
 
     payload = result.to_dict()
     meta = result.context.meta
-    model = next((a.model for a in result.agent_results if a.model and a.model != "none"), "none")
-
-    category_counts: dict[str, int] = {}
-    file_counts: dict[str, int] = {}
-    for finding in result.findings:
-        category_counts[finding.category.value] = category_counts.get(finding.category.value, 0) + 1
-        path = finding.path or "(repository)"
-        file_counts[path] = file_counts.get(path, 0) + 1
-
-    def bars(counts: dict[str, int]) -> list[dict[str, Any]]:
-        maximum = max(counts.values(), default=1)
-        return [
-            {"label": label, "count": count, "width": round(100 * count / maximum)}
-            for label, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-        ]
-
     return template.render(
         title=meta.title or f"{meta.base_ref} → {meta.head_ref}",
         repo=payload["repo"],
@@ -202,20 +169,17 @@ def render_html(result: ReviewResult) -> str:
         guard_enabled=result.policy.get("network_guard_enabled", result.airgapped),
         require_evidence=result.policy.get("require_evidence", True),
         fail_on=result.policy.get("fail_on", "blocker"),
-        model=model,
         tools_used=result.tools_used,
-        analyzers=payload["analyzers"],
-        category_bars=bars(category_counts),
-        file_bars=bars(dict(sorted(file_counts.items(), key=lambda item: -item[1])[:8])),
         duration=f"{result.duration_s:.1f}",
         generated_at=datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         warnings=result.warnings,
-        agents=payload["agents"],
-        findings_by_file=[
-            (path, [f.to_dict() for f in findings])
-            for path, findings in result.iter_grouped_by_file()
-        ],
         version=VERSION,
+        scope=scope_view(result),
+        scope_only=scope_only,
+        steps=review_view(result),
+        icon=_ICON,
+        checks_intro=CHECKS_INTRO,
+        model_line=_model_line(result),
     )
 
 
@@ -322,6 +286,7 @@ RENDERERS = {
     "html": (render_html, "review.html"),
     "json": (render_json, "review.json"),
     "sarif": (render_sarif, "review.sarif"),
+    "pr-comment": (render_pr_comment, "review.comment.md"),
 }
 
 

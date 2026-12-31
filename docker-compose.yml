@@ -56,7 +56,7 @@ services:
     entrypoint: ["streamlit"]
     command:
       - "run"
-      - "/opt/venv/lib/python3.12/site-packages/vibekill/ui.py"
+      - "/opt/venv/lib/python3.13/site-packages/vibekill/ui.py"
       - "--server.port=8501"
       - "--server.address=0.0.0.0"
       - "--server.headless=true"

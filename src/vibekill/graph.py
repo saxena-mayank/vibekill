@@ -166,11 +166,11 @@ def _make_aggregate_node(settings: Settings, client: LLMClient):
             for result in agent_results:
                 result.llm_calls = share
 
-        if not client.available:
-            warnings.append(
-                "No local model was reachable, so this review covers deterministic analysis only. "
-                f"Configure llm.base_url (currently {settings.llm.base_url}) to enable the agents."
-            )
+        # Choosing no model is a normal setup, not a problem. A host the policy refused is
+        # already explained by the pipeline.
+        if not client.available and settings.llm.provider != "none" and settings.llm_host_allowed():
+            why = f" ({client.reason})" if getattr(client, "reason", "") else ""
+            warnings.append(f"No model answered at {settings.llm.base_url}{why}, so the AI review did not run.")
 
         result = aggregate(
             context,

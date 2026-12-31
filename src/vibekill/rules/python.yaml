@@ -1,0 +1,149 @@
+# Starter rules for Python. Each one is narrow on purpose: a rule that cries wolf gets the
+# whole tool switched off. They cover mistakes that ruff and bandit do not.
+# Test cases live in tests/semgrep/python.py ("ruleid" must match, "ok" must not).
+rules:
+  - id: vibekill-log-sensitive-value
+    languages: [python]
+    severity: WARNING
+    message: A password, key or token is written to the log, where anyone who can read logs can read it.
+    metadata:
+      category: security
+      shortDescription: Secret written to the log
+    patterns:
+      - pattern-either:
+          - pattern: $LOG.$LEVEL(..., f"...{$SECRET}...", ...)
+          - pattern: $LOG.$LEVEL("...", ..., $SECRET, ...)
+          - pattern: $LOG.$LEVEL("..." % $SECRET, ...)
+          - pattern: $LOG.$LEVEL("...".format(..., $SECRET, ...), ...)
+      - metavariable-regex:
+          metavariable: $LOG
+          regex: ^(logger|logging|log|LOG|LOGGER|_logger|_log|self\.logger|self\.log)$
+      - metavariable-regex:
+          metavariable: $LEVEL
+          regex: ^(debug|info|warning|warn|error|exception|critical)$
+      # A name that IS a secret ("token", "access_token", "db_password"), not one that merely
+      # contains the word ("token_count", "max_tokens", "password_policy").
+      - metavariable-regex:
+          metavariable: $SECRET
+          regex: (?i)^(.*[._])?(password|passwd|secret|api_?key|access_?token|refresh_?token|auth_?token|id_?token|token|authorization|credentials?|private_?key)$
+
+  - id: vibekill-mutable-default-argument
+    languages: [python]
+    severity: WARNING
+    message: This changes a list, dict or set that is the function's default value. That default is created once, so the change shows up in every later call.
+    metadata:
+      category: correctness
+      shortDescription: Default value is shared between calls
+    # An unchanged default such as `options={}` is common and harmless, so this only fires
+    # where the function modifies it, and it points at that line.
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              def $F(..., $ARG=[], ...):
+                  ...
+          - pattern-inside: |
+              def $F(..., $ARG={}, ...):
+                  ...
+          - pattern-inside: |
+              def $F(..., $ARG=set(), ...):
+                  ...
+          - pattern-inside: |
+              def $F(..., $ARG=[...], ...):
+                  ...
+          - pattern-inside: |
+              def $F(..., $ARG={...}, ...):
+                  ...
+      - pattern-either:
+          - patterns:
+              - pattern: $ARG.$M(...)
+              - metavariable-regex:
+                  metavariable: $M
+                  regex: ^(append|extend|insert|add|update|pop|popitem|remove|discard|clear|setdefault|sort|reverse)$
+          - pattern: $ARG[...] = $V
+          - pattern: $ARG += $V
+
+  - id: vibekill-sleep-in-async
+    languages: [python]
+    severity: INFO
+    message: time.sleep blocks the whole event loop, so every other request waits. Use "await asyncio.sleep(...)".
+    metadata:
+      category: correctness
+      shortDescription: Blocking sleep inside async code
+    patterns:
+      - pattern-inside: |
+          async def $F(...):
+              ...
+      - pattern: time.sleep(...)
+      # A call inside a nested function may run on a thread, so leave the whole function alone.
+      # (semgrep's "def" also matches "async def", so this can't be written more simply.)
+      - pattern-not-inside: |
+          async def $F(...):
+              ...
+              def $G(...):
+                  ...
+                  time.sleep(...)
+                  ...
+
+  - id: vibekill-blocking-request-in-async
+    languages: [python]
+    severity: INFO
+    message: requests makes the whole event loop wait for the network. Use an async client such as httpx.AsyncClient.
+    metadata:
+      category: correctness
+      shortDescription: Blocking web request inside async code
+    patterns:
+      - pattern-inside: |
+          async def $F(...):
+              ...
+      - pattern-either:
+          - pattern: requests.get(...)
+          - pattern: requests.post(...)
+          - pattern: requests.put(...)
+          - pattern: requests.patch(...)
+          - pattern: requests.delete(...)
+          - pattern: requests.request(...)
+      - pattern-not-inside: |
+          async def $F(...):
+              ...
+              def $G(...):
+                  ...
+                  requests.$M(...)
+                  ...
+
+  - id: vibekill-sql-built-from-text
+    languages: [python]
+    severity: WARNING
+    message: A database query is built by putting values into text. If any value comes from a user they can change the query. Pass values as parameters instead.
+    metadata:
+      category: security
+      shortDescription: Database query built from text
+    pattern-either:
+      - pattern: $DB.execute(f"...{$X}...", ...)
+      - pattern: $DB.execute("..." % $X, ...)
+      - pattern: $DB.execute("...".format(...), ...)
+      - pattern: $DB.execute("..." + $X, ...)
+      - pattern: $DB.execute("..." + $X + "...", ...)
+      - pattern: $DB.executemany(f"...{$X}...", ...)
+
+  - id: vibekill-jwt-signature-not-checked
+    languages: [python]
+    severity: ERROR
+    message: The token's signature is not checked, so anyone can forge a token and be believed.
+    metadata:
+      category: security
+      shortDescription: Login token accepted without checking it
+    pattern-either:
+      - pattern: jwt.decode(..., verify=False, ...)
+      - pattern: |
+          jwt.decode(..., options={..., "verify_signature": False, ...}, ...)
+
+  - id: vibekill-cors-allow-all-with-credentials
+    languages: [python]
+    severity: WARNING
+    message: Any website may call this API with the visitor's cookies. List the sites you trust instead of "*".
+    metadata:
+      category: security
+      shortDescription: Any website can use the visitor's login
+    pattern-either:
+      - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
+      - pattern: CORS($APP, ..., origins="*", ..., supports_credentials=True, ...)

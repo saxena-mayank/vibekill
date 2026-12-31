@@ -12,18 +12,22 @@ one method. See docs/CONTRIBUTING.md.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
+from urllib.parse import quote
 
 from .diffparse import filter_files, parse_unified_diff, truncate_to_budget
 from .models import FileDiff, RepoMeta, ReviewContext
 from .settings import Settings
+from .tls import verify
 
-# Reading whole files into prompts is only safe for small ones; a single
-# generated file would otherwise evict the rest of the diff from the context.
-FULL_FILE_MAX_CHARS = 20_000
+# Whole files are read for the AST checks and the evidence gate. They never go into model
+# prompts, which use the diff only. The cap stops a huge generated file using lots of memory.
+FULL_FILE_MAX_CHARS = 2_000_000
 REPO_INDEX_MAX_ENTRIES = 2_000
 
 
@@ -240,8 +244,9 @@ class GitHubPRSource:
 
     def _headers(self, accept: str) -> dict[str, str]:
         headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
-        if self.settings.github.token:
-            headers["Authorization"] = f"Bearer {self.settings.github.token}"
+        token, _ = github_token(self.settings)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
 
     def fetch(self) -> ReviewContext:
@@ -250,7 +255,7 @@ class GitHubPRSource:
         base = f"{self.settings.github.api_url}/repos/{self.repo}/pulls/{self.pr_number}"
         timeout = self.settings.github.timeout_s
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            with httpx.Client(timeout=timeout, follow_redirects=True, verify=verify()) as client:
                 meta_resp = client.get(base, headers=self._headers("application/vnd.github+json"))
                 meta_resp.raise_for_status()
                 pr = meta_resp.json()
@@ -261,10 +266,11 @@ class GitHubPRSource:
         except httpx.HTTPStatusError as exc:
             detail = _github_error_detail(exc)
             raise SourceError(
-                f"GitHub API returned {exc.response.status_code} for {self.repo}#{self.pr_number}: {detail}"
+                f"GitHub API returned {exc.response.status_code} for {self.repo}#{self.pr_number}: {detail}. "
+                + _explain_refusal(exc.response, self.settings, self.repo, self.pr_number)
             ) from exc
         except httpx.HTTPError as exc:
-            raise SourceError(f"could not reach the GitHub API: {exc}") from exc
+            raise SourceError(f"could not reach the GitHub API: {exc}{_tls_hint(exc)}") from exc
 
         files = parse_unified_diff(raw_diff)
         meta = RepoMeta(
@@ -280,7 +286,177 @@ class GitHubPRSource:
             pr_number=self.pr_number,
             remote_url=pr.get("html_url") or "",
         )
-        return _finalise(files, meta, self.settings, mode="github")
+        context = _finalise(files, meta, self.settings, mode="github")
+        self._attach_contents(context)
+        return context
+
+    def _attach_contents(self, context: ReviewContext) -> None:
+        """Download each changed file at the PR's head commit.
+
+        The API only gives the diff, but the deterministic checks need whole files.
+        A file that can't be fetched is left without contents and listed in the notes.
+        """
+        import httpx
+
+        sha = context.meta.head_sha
+        targets = [f for f in context.files if not f.is_binary and f.change_type != "deleted"]
+        if not sha or not targets:
+            return
+        base = f"{self.settings.github.api_url}/repos/{self.repo}/contents"
+        failed: list[str] = []
+        too_large: list[str] = []
+        rate_limited = False
+        with httpx.Client(timeout=self.settings.github.timeout_s, follow_redirects=True, verify=verify()) as client:
+            for f in targets:
+                try:
+                    response = client.get(
+                        f"{base}/{quote(f.path)}",
+                        params={"ref": sha},
+                        headers=self._headers("application/vnd.github.raw+json"),
+                    )
+                except httpx.HTTPError:
+                    failed.append(f.path)
+                    continue
+                if response.status_code != 200:
+                    failed.append(f.path)
+                    if response.status_code in (403, 429) and response.headers.get("x-ratelimit-remaining") == "0":
+                        rate_limited = True
+                elif len(response.text) > FULL_FILE_MAX_CHARS:
+                    too_large.append(f.path)
+                else:
+                    f.new_content = response.text
+        if failed:
+            context.notes.append(
+                f"Could not download {len(failed)} of {len(targets)} changed file(s) "
+                f"({_names(failed)}), so checks that need the whole file skipped them."
+                + (
+                    " GitHub's request limit was reached: requests without a token get 60 per hour. "
+                    "Set GITHUB_TOKEN to raise it to 5,000."
+                    if rate_limited
+                    else ""
+                )
+            )
+        if too_large:
+            context.notes.append(
+                f"{len(too_large)} file(s) too large to check in full "
+                f"(over {FULL_FILE_MAX_CHARS} characters): {_names(too_large)}."
+            )
+
+
+PUBLIC_API_HOST = "api.github.com"
+
+
+def _host(url: str) -> str:
+    from urllib.parse import urlparse
+
+    return (urlparse(url).hostname or "").lower()
+
+
+def github_token(settings: Settings) -> tuple[str | None, str]:
+    """The token to send to settings.github.api_url, and where it came from (for messages).
+
+    A token only works on the server that issued it, and sending it anywhere else hands it to
+    that server. So the standard variables are matched to their server, the way the gh CLI does:
+    GITHUB_TOKEN or GH_TOKEN go to github.com, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN
+    go to any other server. GITHUB_TOKEN also goes to a server the operator configured, or the
+    one GitHub Actions names in GITHUB_API_URL. A token typed into the app or set as
+    github.token goes to the server in the review.
+    """
+    if settings.github.token:
+        return settings.github.token, "the access token you entered"
+    host = _host(settings.github.api_url)
+    public = (os.environ.get("GH_TOKEN"), "GH_TOKEN"), (os.environ.get("GITHUB_TOKEN"), "GITHUB_TOKEN")
+    if host == PUBLIC_API_HOST:
+        return next(((t, n) for t, n in public if t), (None, ""))
+    for name in ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        if os.environ.get(name):
+            return os.environ[name], name
+    trusted = not settings.github.from_link or host == _host(os.environ.get("GITHUB_API_URL", ""))
+    if trusted and os.environ.get("GITHUB_TOKEN"):
+        return os.environ["GITHUB_TOKEN"], "GITHUB_TOKEN"
+    return None, ""
+
+
+def _explain_refusal(response, settings: Settings, repo: str = "", pr_number: int | None = None) -> str:
+    """What a 401, 403 or 404 from GitHub means here, and what to do."""
+    host = _host(settings.github.api_url)
+    public = host == PUBLIC_API_HOST
+    token, source = github_token(settings)
+    wanted = "GITHUB_TOKEN" if public else "GH_ENTERPRISE_TOKEN"
+    where = "github.com" if public else host.removeprefix("api.")
+    status = response.status_code
+    if status == 401:
+        return (
+            f"The server rejected the token from {source or 'the request'}: it has expired, been revoked, "
+            "or was made on a different server (a token only works on the server that issued it). "
+            f"Create a new one on {where}. A rejected token blocks public repositories too; unset it "
+            "to read public ones without a token."
+        )
+    if status == 403 and response.headers.get("x-github-sso"):
+        return (
+            "The organisation uses single sign-on, and this token has not been authorised for it. "
+            "On the token's settings page, choose Configure SSO and authorise the organisation."
+        )
+    if status in (403, 429) and response.headers.get("x-ratelimit-remaining") == "0":
+        return f"GitHub's request limit was reached: 60 per hour without a token. Set {wanted} to raise it."
+    if status in (403, 404):
+        if token:
+            return _diagnose_not_found(settings, token, source, repo, pr_number)
+        unused = (
+            " GITHUB_TOKEN is set but was not sent, because it belongs to github.com and this server "
+            "can't use it."
+            if not public and os.environ.get("GITHUB_TOKEN")
+            else ""
+        )
+        return (
+            f"Check the link. If the repository is private, set {wanted} to a token made on {where} "
+            f"that can read it.{unused}"
+        )
+    return ""
+
+
+def _diagnose_not_found(settings: Settings, token: str, source: str, repo: str, pr_number: int | None) -> str:
+    """Ask the same server who the token belongs to and whether it can see the repository.
+
+    GitHub answers "Not Found" both for a wrong link and for a repository the token can't
+    see, so these two read-only questions are the only way to tell the causes apart.
+    """
+    import httpx
+
+    api = settings.github.api_url.rstrip("/")
+    host = _host(api).removeprefix("api.")
+    owner = repo.split("/", 1)[0]
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+               "Authorization": f"Bearer {token}"}
+    generic = (
+        f"Either the link is wrong, or the token from {source} can't see this repository. A fine-grained "
+        "token needs this repository selected, with Pull requests: Read and Contents: Read."
+    )
+    try:
+        with httpx.Client(timeout=settings.github.timeout_s, verify=verify()) as client:
+            user = client.get(f"{api}/user", headers=headers)
+            if user.status_code == 401:
+                return (
+                    f"{host} doesn't recognise the token from {source}: it was made on a different server, "
+                    "or it has expired or been revoked. Make it on this server."
+                )
+            visible = client.get(f"{api}/repos/{repo}", headers=headers).status_code == 200
+    except httpx.HTTPError:
+        return generic
+    login = user.json().get("login", "") if user.status_code == 200 else ""
+    if visible:
+        return (
+            f"The token from {source} can see {repo}, so pull request #{pr_number} doesn't exist there. "
+            "Check the number in the link."
+        )
+    works = f"The token from {source} works and belongs to {login}" if login else f"The token from {source} works"
+    return (
+        f"{works}, but it can't see {repo}. The permissions can be right and this still happens. On the "
+        f"token's page check: the Resource owner is the organisation {owner}, not your own account; the "
+        "repository is listed under Repository access, with Contents: Read and Pull requests: Read; and "
+        "the token is not marked Pending (waiting for the organisation to approve it). If "
+        f"{owner} blocks fine-grained tokens, use a classic token with the repo scope instead."
+    )
 
 
 def _github_error_detail(exc: object) -> str:
@@ -313,8 +489,50 @@ def _finalise(
     return context
 
 
+def _tls_hint(exc: object) -> str:
+    if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+        return ""
+    return (
+        ". This machine does not trust the server's certificate authority. Ask your administrator "
+        "for the company certificate authority file (a .pem) and start vibekill with "
+        "SSL_CERT_FILE=/path/to/ca.pem, or install it in the system certificate store."
+    )
+
+
+def _names(paths: list[str]) -> str:
+    shown = ", ".join(paths[:3])
+    return shown + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
+
+
+# Files that change how an analyser behaves. A PR must not be able to configure the tools
+# that review it, so these are never written to the snapshot.
+_TOOL_CONFIG_NAMES = {
+    "pyproject.toml", "ruff.toml", ".ruff.toml", "setup.cfg", "tox.ini", ".bandit",
+    "bandit.yaml", "bandit.yml", ".semgrepignore",
+}
+
+
+def write_snapshot(files: Iterable[FileDiff]) -> Path:
+    """Write the fetched files into a new temporary folder and return it.
+
+    The caller deletes the folder. Paths that would land outside it are skipped.
+    """
+    root = Path(tempfile.mkdtemp(prefix="vibekill-snapshot-"))
+    for f in files:
+        rel = PurePosixPath(f.path)
+        name = rel.name
+        if f.new_content is None or rel.is_absolute() or ".." in rel.parts:
+            continue
+        if name in _TOOL_CONFIG_NAMES or name.startswith((".semgrep", "semgrep")):
+            continue
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f.new_content, "utf-8")
+    return root
+
+
 def _attach_file_contents(context: ReviewContext, root: Path) -> None:
-    """Read small files for local AST heuristics."""
+    """Read the changed files for local AST heuristics, up to FULL_FILE_MAX_CHARS each."""
     for file_diff in context.files:
         if file_diff.is_binary or file_diff.change_type == "deleted":
             continue

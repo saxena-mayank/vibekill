@@ -1,0 +1,55 @@
+{% macro card(c) %}
+<details class="finding {{ c.severity }}"{% if c.action in ("fix", "look") %} open{% endif %}>
+  <summary>
+    <span class="badge {{ c.severity }}">{{ c.action_label }}</span>
+    <span class="title">{{ c.title }}</span>
+    {% if c.path %}<span class="location">{{ c.path }}{% if c.line %}:{{ c.line }}{% endif %}</span>{% endif %}
+  </summary>
+  <div class="body">
+    <p><strong>What it means:</strong> {{ c.what }}</p>
+    {% if c.evidence %}<pre class="evidence">{{ c.evidence }}</pre>{% endif %}
+    {% if c.suggestion %}<div class="fix"><strong>Suggested fix</strong><p>{{ c.suggestion }}</p></div>{% endif %}
+    <p class="letgo"><strong>Fine to let go if</strong> {{ c.let_go_if }}</p>
+    <p class="meta">Found by {{ c.found_by }}.{% if c.trust %} {{ c.trust }}{% endif %}</p>
+    {% if c.detail %}<details class="tech"><summary>Technical detail</summary><p>{{ c.detail }}</p></details>{% endif %}
+  </div>
+</details>
+{% endmacro %}
+
+{% macro status(row) %}<td class="{{ "ok" if row.status == "ran" else ("bad" if row.status in ("failed", "missing") else "skip") }}">{{ row.result }}</td>{% endmacro %}
+
+<section aria-labelledby="checks-heading">
+  <h2 id="checks-heading">1. Automatic checks</h2>
+  <p class="sub">{{ checks_intro }}</p>
+  <table>
+    <thead><tr><th scope="col">Check</th><th scope="col">Looks for</th><th scope="col">Result</th></tr></thead>
+    <tbody>
+    {% for t in steps.checks.tools %}<tr><th scope="row">{{ t.label }}</th><td class="sub">{{ t.looks_for }}</td>{{ status(t) }}</tr>{% endfor %}
+    </tbody>
+  </table>
+  <div class="step-verdict {{ steps.checks.verdict }}"><strong>Automatic checks: {{ steps.checks.verdict_label }}</strong> &middot; {{ steps.checks.summary }}</div>
+  {% for c in steps.checks.cards %}{{ card(c) }}{% endfor %}
+</section>
+
+<section aria-labelledby="ai-heading">
+  <h2 id="ai-heading">2. AI review</h2>
+  <p class="sub">{{ steps.ai.model_line }}. AI findings must quote a real line from the change, or they are dropped.</p>
+  {% if steps.ai.ran %}
+  <table><tbody>
+    {% for a in steps.ai.agents %}<tr><th scope="row">{{ a.label }}</th>
+      {{ status(a) }}</tr>{% endfor %}
+  </tbody></table>
+  <div class="step-verdict {{ steps.ai.verdict }}"><strong>AI review: {{ steps.ai.verdict_label }}</strong> &middot; {{ steps.ai.summary }}</div>
+  {% for c in steps.ai.cards %}{{ card(c) }}{% endfor %}
+  {% else %}
+  <aside class="note">{{ steps.ai.not_run_reason }}</aside>
+  {% endif %}
+</section>
+
+<section aria-labelledby="verdict-heading">
+  <h2 id="verdict-heading">3. Overall verdict</h2>
+  <div class="verdict {{ verdict }}" role="status"><strong>{{ steps.overall.verdict_label }}</strong> &middot; changes are requested at: {{ fail_on }}</div>
+  <p>{{ steps.overall.reason }}</p>
+  {% for c in steps.overall.caveats %}<aside class="note">{{ c }}</aside>{% endfor %}
+  <p class="sub">{{ stats.files_reviewed }} file(s) reviewed &middot; {{ stats.severity_counts.blocker }} blocker, {{ stats.severity_counts.major }} major, {{ stats.severity_counts.minor }} minor, {{ stats.severity_counts.info }} info &middot; {{ stats.dropped_unverified }} AI finding(s) dropped because their quote didn't match &middot; {{ stats.deduped }} duplicate(s) merged</p>
+</section>

@@ -45,7 +45,7 @@ class ReviewRequest(BaseModel):
     github_repo: str | None = Field(default=None, description="owner/name")
     pr_number: int | None = Field(default=None, ge=1)
 
-    provider: Literal["auto", "ollama", "openai", "none"] | None = None
+    provider: Literal["auto", "ollama", "openai", "anthropic", "bedrock", "none"] | None = None
     model: str | None = None
     llm_base_url: str | None = None
     fail_on: Literal["blocker", "major", "minor", "info"] | None = None

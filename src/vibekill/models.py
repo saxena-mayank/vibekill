@@ -201,6 +201,8 @@ class FileDiff:
     new_content: str | None = None
     additions: int = 0
     deletions: int = 0
+    # (new_content, its lines), so line_at doesn't re-split a large file on every call.
+    _lines: tuple[str, list[str]] | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_test_file(self) -> bool:
@@ -233,7 +235,9 @@ class FileDiff:
     def line_at(self, lineno: int) -> str | None:
         """Post-change content of `lineno`, from full content or the hunks."""
         if self.new_content is not None:
-            lines = self.new_content.splitlines()
+            if self._lines is None or self._lines[0] is not self.new_content:
+                self._lines = (self.new_content, self.new_content.splitlines())
+            lines = self._lines[1]
             if 1 <= lineno <= len(lines):
                 return lines[lineno - 1]
         for hunk in self.hunks:
@@ -281,6 +285,13 @@ class ReviewContext:
     # silently unreviewed file is worse than an obviously unreviewed one.
     skipped_files: list[str] = field(default_factory=list)
     excluded_files: list[str] = field(default_factory=list)
+    # Set when scope checking runs. None means it was skipped.
+    comprehension: Comprehension | None = None
+    # A temporary folder holding the changed files, for analysers that need real files.
+    # Only used for pull request links, where there is no local checkout.
+    workdir: str | None = None
+    # Things the source couldn't do, for example files it failed to download.
+    notes: list[str] = field(default_factory=list)
 
     @property
     def additions(self) -> int:
@@ -307,6 +318,167 @@ class ReviewContext:
         for f in self.files:
             counts[f.language] = counts.get(f.language, 0) + f.additions
         return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+# --------------------------------------------------------------------------- #
+# Declared intent
+# --------------------------------------------------------------------------- #
+# Where intent came from, strongest first. "file" is any markdown the user points at.
+IntentKind = Literal["file", "title", "description", "commits"]
+IntentStatus = Literal["found", "weak", "none"]
+INTENT_KIND_RANK: dict[str, int] = {"file": 3, "title": 2, "description": 2, "commits": 1}
+
+
+@dataclass(slots=True)
+class IntentSource:
+    kind: IntentKind
+    label: str
+    chars: int = 0
+
+
+@dataclass(slots=True)
+class Intent:
+    """What the PR says it is for, as terms that can be matched to files.
+
+    Each term keeps the strongest source that named it. `status` is "none" when
+    there is nothing to compare against.
+    """
+
+    status: IntentStatus = "none"
+    sources: list[IntentSource] = field(default_factory=list)
+    terms: dict[str, IntentKind] = field(default_factory=dict)
+    paths: dict[str, IntentKind] = field(default_factory=dict)
+    symbols: dict[str, IntentKind] = field(default_factory=dict)
+    tasks: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "sources": [{"kind": s.kind, "label": s.label, "chars": s.chars} for s in self.sources],
+            "terms": dict(self.terms),
+            "paths": dict(self.paths),
+            "symbols": dict(self.symbols),
+            "tasks": list(self.tasks),
+            "notes": list(self.notes),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Grouping the change by purpose
+# --------------------------------------------------------------------------- #
+# UNCLASSIFIED: no usable intent, so nothing can be called untraced.
+GroupName = Literal["CORE", "SUPPORTING", "INCIDENTAL", "UNTRACED", "UNCLASSIFIED"]
+GROUP_ORDER: tuple[str, ...] = ("CORE", "SUPPORTING", "INCIDENTAL", "UNTRACED", "UNCLASSIFIED")
+
+
+@dataclass(slots=True)
+class FileGroup:
+    """The group a changed file was placed in, and why.
+
+    `reason` is a stable code like "core.path_named". `evidence` is short, checkable facts.
+    """
+
+    path: str
+    group: GroupName
+    reason: str
+    evidence: list[str] = field(default_factory=list)
+    old_path: str | None = None
+    language: str = "unknown"
+    additions: int = 0
+    deletions: int = 0
+    what: str = ""  # one line: what changed, from a template
+    why: str = ""  # one line: why it may be here, from a template
+    model_note: str = ""  # optional model sentence, only kept if its quote checks out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "old_path": self.old_path,
+            "group": self.group,
+            "reason": self.reason,
+            "what": self.what,
+            "why": self.why,
+            "model_note": self.model_note,
+            "evidence": list(self.evidence),
+            "language": self.language,
+            "additions": self.additions,
+            "deletions": self.deletions,
+        }
+
+
+@dataclass(slots=True)
+class Signal:
+    """A fact about the scope of the change. Never affects the verdict or exit code."""
+
+    code: str
+    message: str
+    path: str | None = None
+    line: int | None = None
+    evidence: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "path": self.path,
+            "line": self.line,
+            "evidence": list(self.evidence),
+        }
+
+
+@dataclass(slots=True)
+class Question:
+    """Something to ask the PR author. A question, never a verdict."""
+
+    code: str
+    text: str
+    path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"code": self.code, "text": self.text, "path": self.path}
+
+
+@dataclass(slots=True)
+class Rationale:
+    """Whether the PR description explains why each area of the code changed."""
+
+    status: Literal["ok", "partial", "missing", "not_checked"] = "not_checked"
+    uncovered: list[str] = field(default_factory=list)
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"status": self.status, "uncovered": list(self.uncovered), "note": self.note}
+
+
+@dataclass(slots=True)
+class Comprehension:
+    """Declared intent compared with the actual change. Advisory only."""
+
+    intent: Intent = field(default_factory=Intent)
+    files: list[FileGroup] = field(default_factory=list)
+    signals: list[Signal] = field(default_factory=list)
+    questions: list[Question] = field(default_factory=list)
+    rationale: Rationale = field(default_factory=Rationale)
+    notes: list[str] = field(default_factory=list)
+    group_text: dict[str, str] = field(default_factory=dict)
+    model_line: str = ""  # which model ran and where the diff went
+
+    def counts(self) -> dict[str, int]:
+        return {g: sum(1 for f in self.files if f.group == g) for g in GROUP_ORDER}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "intent": self.intent.to_dict(),
+            "groups": self.counts(),
+            "group_text": dict(self.group_text),
+            "model": self.model_line,
+            "files": [f.to_dict() for f in self.files],
+            "signals": [x.to_dict() for x in self.signals],
+            "questions": [q.to_dict() for q in self.questions],
+            "rationale": self.rationale.to_dict(),
+            "notes": list(self.notes),
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -503,7 +675,14 @@ class ReviewResult:
             "agents": [a.to_dict() for a in self.agent_results],
             "findings": [f.to_dict() for f in self.findings],
             "warnings": self.warnings,
+            **self._comprehension_dict(),
         }
+
+    def _comprehension_dict(self) -> dict[str, Any]:
+        """Optional section. Absent when scope checking did not run."""
+        if self.context.comprehension is None:
+            return {}
+        return {"comprehension": self.context.comprehension.to_dict()}
 
 
 def sort_findings(findings: Iterable[Finding]) -> list[Finding]:

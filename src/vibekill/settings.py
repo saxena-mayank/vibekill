@@ -58,7 +58,7 @@ class LLMSettings(BaseModel):
     will actually deploy.
     """
 
-    provider: Literal["auto", "ollama", "openai", "none"] = "auto"
+    provider: Literal["auto", "ollama", "openai", "anthropic", "bedrock", "none"] = "auto"
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5-coder:7b"
     # Low temperature and a fixed seed keep CI runs from arguing with each other
@@ -74,6 +74,8 @@ class LLMSettings(BaseModel):
     # thrashes and total wall-clock gets worse rather than better.
     max_concurrency: int = Field(default=2, ge=1, le=16)
     api_key: str | None = None
+    # Sent with every Anthropic request. Only used by the "anthropic" provider.
+    api_version: str = "2023-06-01"
 
 
 class ToolSettings(BaseModel):
@@ -87,6 +89,9 @@ class ToolSettings(BaseModel):
     # Local rule directories. `semgrep --config auto` contacts the Semgrep
     # registry, so air-gapped mode refuses it and uses these instead.
     semgrep_configs: list[str] = Field(default_factory=list)
+    # vibekill's own starter rules (Python and JavaScript/TypeScript). They are local files,
+    # so they run offline. Your semgrep_configs run in addition to them.
+    semgrep_bundled_rules: bool = True
     timeout_s: int = Field(default=120, ge=10)
     # Only surface findings on lines this diff actually touched.
     changed_lines_only: bool = True
@@ -110,11 +115,29 @@ class AgentsSettings(BaseModel):
         return getattr(self, name)
 
 
+class ScopeSettings(BaseModel):
+    """Settings for the intent-versus-change check. Advisory only."""
+
+    enabled: bool = True
+    # Link score needed for CORE. A word shared with the file path and one shared with a
+    # name defined in the change are worth 0.5 each.
+    core_min_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    # Past these the report shows the counts. They are hints, not limits.
+    max_files_advisory: int = Field(default=10, ge=1)
+    max_lines_advisory: int = Field(default=400, ge=1)
+    # Report when the PR description doesn't explain why each area changed. Report only.
+    check_rationale: bool = True
+
+
 class GitHubSettings(BaseModel):
     """GitHub PR source configuration."""
 
     api_url: str = "https://api.github.com"
+    # A token for this server, sent to whatever server api_url names. GITHUB_TOKEN and
+    # GH_ENTERPRISE_TOKEN are read separately, per server; see sources.github_token.
     token: str | None = None
+    # True when api_url came from a pasted pull request link rather than the operator.
+    from_link: bool = False
     repo: str = ""  # owner/name
     pr_number: int | None = None
     timeout_s: int = Field(default=30, ge=5)
@@ -152,6 +175,7 @@ class Settings(BaseSettings):
     tools: ToolSettings = ToolSettings()
     agents: AgentsSettings = AgentsSettings()
     github: GitHubSettings = GitHubSettings()
+    scope: ScopeSettings = ScopeSettings()
     # Notes produced while loading config, such as policy keys ignored because they
     # came from the PR head. Surfaced in the review's warnings.
     config_warnings: list[str] = Field(default_factory=list)
@@ -166,9 +190,6 @@ class Settings(BaseSettings):
         """Allow only GitHub and the configured model endpoint in connected mode."""
         if self.mode != "github":
             return self
-
-        if not self.github.token:
-            self.github.token = os.getenv("GITHUB_TOKEN")
 
         for host in (self.api_url_host(), self.llm_host()):
             if host and host not in self.allow_hosts:
@@ -233,6 +254,8 @@ class Settings(BaseSettings):
             data = _read_config(path)
             if trusted_ref:
                 data, warnings = _apply_trusted_policy(data, path, trusted_ref)
+        data, admin_warnings = _apply_admin_policy(data)
+        warnings += admin_warnings
         merged = _deep_merge(data, _environment_overrides())
         merged = _deep_merge(merged, _prune_none(overrides))
         settings = cls(**merged)
@@ -246,11 +269,33 @@ POLICY_KEYS: tuple[tuple[str, ...], ...] = (
     ("mode",),
     ("enforce_airgap",),
     ("allow_hosts",),
+    ("llm", "provider"),
     ("llm", "base_url"),
     ("llm", "api_key"),
     ("github", "api_url"),
     ("github", "token"),
 )
+
+
+def _apply_admin_policy(data: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Overlay policy keys from the file named by VIBEKILL_ADMIN_CONFIG, if it is set.
+
+    The file lives outside the repository and is set up by whoever runs the CI job, so
+    it outranks both the PR and the base branch.
+    """
+    name = os.environ.get("VIBEKILL_ADMIN_CONFIG")
+    if not name:
+        return data, []
+    try:
+        admin = tomllib.loads(Path(name).read_text("utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return data, [f"VIBEKILL_ADMIN_CONFIG ({name}) could not be read: {exc}; it was not applied"]
+    merged = json.loads(json.dumps(data))
+    for keys in POLICY_KEYS:
+        value = _get_path(admin, keys)
+        if value is not None:
+            _set_path(merged, keys, value)
+    return merged, []
 
 
 def _read_config(path: Path) -> dict[str, Any]:

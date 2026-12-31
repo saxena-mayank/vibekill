@@ -56,10 +56,24 @@ exclude = [
 ]
 
 [llm]
-# auto   : probe Ollama, then an OpenAI-compatible endpoint, else none
-# ollama : native /api/chat
-# openai : any /v1/chat/completions (llama.cpp, vLLM, LM Studio, TGI)
-# none   : no model; deterministic analysis only, and still useful
+# auto      : probe Ollama, then an OpenAI-compatible endpoint, else none
+# ollama    : native /api/chat
+# openai    : any OpenAI-compatible chat/completions: llama.cpp, vLLM, LM Studio, a gateway,
+#             or a hosted API (OpenAI, Azure OpenAI, Gemini, a Llama proxy)
+# anthropic : the Anthropic Messages API
+# bedrock   : Amazon Bedrock Converse, with a Bedrock API key
+# none      : no model; deterministic analysis only, and still useful
+#
+# A host that is not on this machine is "external". It is off unless the operator also
+# lists it in allow_hosts, and every report says the diff was sent there. These keys are
+# read from the base branch, never from the PR: provider, base_url, api_key, allow_hosts.
+# Examples of base_url:
+#   OpenAI       https://api.openai.com/v1
+#   Azure OpenAI https://YOUR-RESOURCE.openai.azure.com/openai/v1
+#   Gemini       https://generativelanguage.googleapis.com/v1beta/openai
+#   Anthropic    https://api.anthropic.com
+#   Bedrock      https://bedrock-runtime.us-east-1.amazonaws.com   (model = the model id)
+# Keep api_key out of the file: set VIBEKILL_LLM__API_KEY in the CI job instead.
 provider = "auto"
 
 base_url = "http://127.0.0.1:11434"
@@ -68,7 +82,11 @@ model = "qwen2.5-coder:7b"
 # Low temperature and a fixed seed so two CI runs on one diff agree.
 temperature = 0.1
 seed = 7
+# For models that think before answering (they need max_completion_tokens), vibekill
+# raises this to at least 16000, because the thinking counts against it.
 max_output_tokens = 2048
+# Sent as the anthropic-version header. Only used by provider = "anthropic".
+api_version = "2023-06-01"
 
 # Prompt budget in characters, roughly 4 per token. Characters rather than tokens
 # so no tokenizer has to ship into an offline install.
@@ -87,9 +105,11 @@ bandit = true
 semgrep = true
 heuristics = true      # built-in, no external binary, always available
 
-# Local Semgrep rule directories. Required for semgrep to run offline:
-# `--config auto` contacts the Semgrep registry with your languages, frameworks
-# and project URL, so air-gapped mode refuses it.
+# vibekill's own semgrep rules for Python and JavaScript/TypeScript. They are local files.
+semgrep_bundled_rules = true
+# Your own semgrep rule folders, run in addition to the above. `--config auto` is never
+# used offline: it contacts the Semgrep registry with your languages, frameworks and
+# project URL.
 semgrep_configs = []
 
 timeout_s = 120
@@ -124,5 +144,21 @@ max_findings = 20
 [github]
 api_url = "https://api.github.com"
 repo = ""           # owner/name
-# Use GITHUB_TOKEN or VIBEKILL_GITHUB__TOKEN. Required for private repositories;
-# fine-grained read-only Contents + Pull requests permissions are enough.
+# Tokens come from the environment, never this file. A token only works on the server that
+# made it, so GITHUB_TOKEN (or GH_TOKEN) is sent to github.com, and GH_ENTERPRISE_TOKEN to
+# any other server. Required for private repositories; read-only Contents and
+# Pull requests permissions are enough.
+
+# Compare what the PR says it does with what it changes. Advisory only.
+# Pass the intent with --pr-title, --pr-body-file and --intent-file.
+[scope]
+enabled = true
+# Link score needed for CORE. A word shared with the file path and one shared with a
+# defined name are worth 0.5 each.
+core_min_score = 0.5
+# Past these, the report shows the file and line counts.
+max_files_advisory = 10
+max_lines_advisory = 400
+# Ask for a line per changed area when the PR description doesn't explain them.
+# Only runs on changes of 4+ files with a description. It never blocks.
+check_rationale = true

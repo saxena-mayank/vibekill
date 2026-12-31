@@ -1,0 +1,22 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# KNOWN WEAKNESS: the PR says customers, the code says clients. A human sees one thing.
+
+expected_signals = []
+
+[case]
+synthetic = true
+title = "Add endpoint returning customers"
+body = "Lists the customers."
+
+[base]
+"app/__init__.py" = '''
+'''
+
+[head]
+"app/api/clients.py" = '''
+def fetch_clients():
+    return []
+'''
+
+[expected]
+"app/api/clients.py" = "CORE"

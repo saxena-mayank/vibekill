@@ -119,8 +119,8 @@ class TestEndToEnd:
         )
         html = run.reports["html"].read_text()
         assert "<style>" in html
-        assert "Findings by category" in html
-        assert "Most affected files" in html
+        for step in ("1. Automatic checks", "2. AI review", "3. Overall verdict"):
+            assert step in html
         assert 'role="status"' in html
         assert "http://" not in html.replace("http://127.0.0.1", "")
         assert "cdn." not in html
@@ -216,3 +216,10 @@ def test_api_rejects_request_controlled_model_egress():
     )
     assert response.status_code == 400
     assert "not allowed by server policy" in response.json()["detail"]
+
+
+def test_the_api_accepts_every_provider_the_settings_do():
+    from vibekill.api import ReviewRequest
+
+    for provider in ("auto", "ollama", "openai", "anthropic", "bedrock", "none"):
+        assert ReviewRequest(provider=provider).settings().llm.provider == provider

@@ -1,0 +1,32 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# No title or description, so nothing can be called untraced.
+
+expected_signals = ["isolated_file:app/api/users.py", "isolated_file:utils/date.py"]
+
+[case]
+synthetic = true
+title = "wip"
+body = ""
+
+[base]
+"app/__init__.py" = '''
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"utils/date.py" = '''
+def today():
+    return 1
+'''
+"pyproject.toml" = '''
+[tool.x]
+v = 1
+'''
+
+[expected]
+"app/api/users.py" = "UNCLASSIFIED"
+"utils/date.py" = "UNCLASSIFIED"
+"pyproject.toml" = "SUPPORTING"

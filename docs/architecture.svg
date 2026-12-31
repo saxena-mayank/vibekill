@@ -24,7 +24,7 @@
     </style>
   </defs>
   <rect width="1200" height="760" rx="16" fill="url(#bg)"/>
-  <text x="55" y="55" class="title">💀 vibekill</text>
+  <text x="55" y="55" class="title">vibekill</text>
   <text x="55" y="82" class="subtitle">Kills the vibe before your diff kills production · one review engine, two source modes</text>
 
   <text x="55" y="125" class="section">1 · INPUT</text>

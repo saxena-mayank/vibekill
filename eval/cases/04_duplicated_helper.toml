@@ -1,0 +1,61 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# The same retry loop written twice in two new places.
+
+expected_signals = ["duplicate_function:payments/client.py", "duplicate_function:payments/helpers.py"]
+
+[case]
+synthetic = true
+title = "Add retry to the payment client"
+body = "Retries failed charges."
+
+[base]
+"payments/client.py" = '''
+def charge(amount):
+    return _post(amount)
+
+
+def _post(amount):
+    return amount
+'''
+
+[head]
+"payments/client.py" = '''
+import time
+
+
+def charge(amount):
+    return _retry(lambda: _post(amount))
+
+
+def _retry(fn):
+    attempts = 0
+    while attempts < 3:
+        try:
+            return fn()
+        except OSError:
+            attempts += 1
+            time.sleep(attempts)
+    raise OSError("gave up")
+
+
+def _post(amount):
+    return amount
+'''
+"payments/helpers.py" = '''
+import time
+
+
+def with_retry(fn):
+    attempts = 0
+    while attempts < 3:
+        try:
+            return fn()
+        except OSError:
+            attempts += 1
+            time.sleep(attempts)
+    raise OSError("gave up")
+'''
+
+[expected]
+"payments/client.py" = "CORE"
+"payments/helpers.py" = "CORE"

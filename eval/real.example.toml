@@ -1,0 +1,15 @@
+# Copy to eval/real/<name>.toml. Labels are your own judgement from reviewing the PR.
+[case]
+synthetic = false
+title = "The PR title as written"
+body = "The PR description as written"
+
+[source]
+repo = "~/code/my-project"
+base = "main"          # a ref that exists in that repository
+head = "feature-branch"
+
+[expected]
+"app/api/users.py" = "CORE"
+"tests/test_users.py" = "SUPPORTING"
+"utils/date.py" = "UNTRACED"

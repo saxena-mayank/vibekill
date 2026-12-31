@@ -7,53 +7,97 @@ computer.
 
 from __future__ import annotations
 
+import base64
 import json
-import re
+import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import streamlit as st
 
-from vibekill.models import ReviewResult, Severity, Verdict
+from vibekill.models import ReviewResult
 from vibekill.pipeline import SourceError, run_review
+from vibekill.prurl import PRLinkError, parse_pr_url
 from vibekill.report import (
     VERSION,
     render_html,
     render_json,
     render_markdown,
+    render_pr_comment,
     render_sarif,
 )
+from vibekill.report.guidance import CHECKS_INTRO, review_view, status_text
 from vibekill.settings import Settings, find_config_file
 
-st.set_page_config(page_title="vibekill", page_icon="💀", layout="wide")
+ICON = Path(__file__).parent / "report" / "icon.svg"
+st.set_page_config(page_title="vibekill", page_icon=str(ICON), layout="wide")
 
-SEVERITY_COLORS = {
-    "blocker": "#c2303a",
-    "major": "#d2761b",
-    "minor": "#3b6fd4",
-    "info": "#6b7580",
+# What each provider needs. `url` and `model` are the starting values; a blank means the
+# person has to supply it. Hints are shown under the field, not hidden in a tooltip.
+PROVIDERS: dict[str, dict[str, Any]] = {
+    "auto": {"label": "Auto-detect local model"},
+    "none": {"label": "Deterministic checks only (fastest)"},
+    "ollama": {
+        "label": "Ollama",
+        "url": "http://127.0.0.1:11434",
+        "url_hint": "Where Ollama is running. This machine by default, so nothing leaves it.",
+        "model": "qwen2.5-coder:7b",
+        "model_hint": "A model you have pulled, for example qwen2.5-coder:7b.",
+        "key": False,
+    },
+    "openai": {
+        "label": "OpenAI-compatible (OpenAI, Azure OpenAI, Gemini, Llama gateway)",
+        "url": "",
+        "url_hint": "Azure OpenAI: https://YOUR-RESOURCE.openai.azure.com/openai/v1 . "
+        "OpenAI: https://api.openai.com/v1 . Gemini: https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "",
+        "model_hint": "Azure OpenAI: the deployment name, not the model family. OpenAI and Gemini: the model name.",
+        "key": True,
+    },
+    "anthropic": {
+        "label": "Anthropic",
+        "url": "https://api.anthropic.com",
+        "url_hint": "Leave as is unless you use a gateway.",
+        "model": "",
+        "model_hint": "A Claude model name from your Anthropic console.",
+        "key": True,
+    },
+    "bedrock": {
+        "label": "Amazon Bedrock (API key)",
+        "url": "",
+        "url_hint": "https://bedrock-runtime.REGION.amazonaws.com , for example us-east-1.",
+        "model": "",
+        "model_hint": "The Bedrock model id, for example anthropic.claude-3-5-sonnet-20240620-v1:0.",
+        "key": True,
+    },
 }
-VERDICT_TEXT = {
-    Verdict.REQUEST_CHANGES: ("Changes requested", "#c2303a"),
-    Verdict.COMMENT: ("Comments to address", "#d2761b"),
-    Verdict.APPROVE: ("No blocking issues", "#2d8a4e"),
-}
+LOCAL_HOSTS = ["127.0.0.1", "localhost", "::1"]
+
+
+def _env_default(provider: str, name: str) -> str:
+    """The value from VIBEKILL_LLM__* when that provider is the one the environment chose."""
+    if os.environ.get("VIBEKILL_LLM__PROVIDER") != provider:
+        return ""
+    return os.environ.get(f"VIBEKILL_LLM__{name}", "")
 
 
 def review_form() -> tuple[bool, dict[str, Any]]:
-    """Render the input form and return ``(submitted, values)``."""
-    st.sidebar.title("💀 vibekill")
-    st.sidebar.caption(f"Kills the vibe before your diff kills production · {VERSION}")
+    """Render the sidebar and return ``(submitted, values)``.
 
+    There is deliberately no st.form here: a form holds every change until it is
+    submitted, so the model fields could not appear when a provider is chosen.
+    """
+    st.sidebar.title("vibekill")
+    st.sidebar.caption(f"Kills the vibe before your diff kills production · {VERSION}")
     mode = st.sidebar.radio(
         "Review source",
         ["airgapped", "github"],
-        format_func=lambda value: "Local repository" if value == "airgapped" else "GitHub PR",
-        help="Local mode blocks public egress. GitHub mode permits only GitHub and the configured model host.",
+        format_func=lambda value: "Local repository" if value == "airgapped" else "Pull request link",
+        help="Local mode blocks public egress. A pull request link permits only that server and the model host.",
     )
-
-    with st.sidebar.form("review", border=False):
-        values: dict[str, Any] = {"mode": mode}
+    values: dict[str, Any] = {"mode": mode}
+    with st.sidebar:
         if mode == "airgapped":
             st.subheader("1 · Repository")
             values["repo_path"] = st.text_input(
@@ -61,6 +105,12 @@ def review_form() -> tuple[bool, dict[str, Any]]:
                 value=".",
                 help="The folder must be a Git repository on the machine running Streamlit.",
             )
+            values["pr_title"] = st.text_input(
+                "What is this change for? (optional)",
+                placeholder="Add GET /users endpoint",
+                help="Used to check which files trace back to the stated purpose.",
+            )
+            values["pr_body"] = st.text_area("Description (optional)", height=80)
             comparison = st.radio("Review", ["Commit range", "Working tree"])
             values["include_uncommitted"] = comparison == "Working tree"
             if values["include_uncommitted"]:
@@ -71,46 +121,79 @@ def review_form() -> tuple[bool, dict[str, Any]]:
                 values["head"] = st.text_input("Head ref", value="HEAD")
         else:
             st.subheader("1 · Pull request")
-            values["github_repo"] = st.text_input("Repository", placeholder="owner/name")
-            values["pr_number"] = st.number_input("PR number", min_value=1, step=1, value=None)
-            st.caption(
-                "Fetch-only: Vibekill will not post to the PR. GITHUB_TOKEN is optional for "
-                "public repositories and required for private ones."
+            values["pr_link"] = st.text_input(
+                "Pull request link",
+                placeholder="https://github.com/owner/repo/pull/12/files",
+                help="Works with github.com and GitHub Enterprise. The title and description are read from the PR.",
             )
+            values["github_token"] = st.text_input(
+                "Access token (private repositories)",
+                type="password",
+                help="Leave empty to use GITHUB_TOKEN for github.com, or GH_ENTERPRISE_TOKEN for your "
+                "company's GitHub server. A token only works on the server that made it. Kept in memory only.",
+            )
+            st.caption("Fetch-only: vibekill never posts to the PR.")
 
         st.subheader("2 · Analysis")
+        names = list(PROVIDERS)
+        chosen = os.environ.get("VIBEKILL_LLM__PROVIDER")
         provider = st.selectbox(
             "Model provider",
-            ["auto", "none", "ollama", "openai"],
-            format_func=lambda value: {
-                "auto": "Auto-detect local model",
-                "none": "Deterministic checks only (fastest)",
-                "ollama": "Ollama",
-                "openai": "OpenAI-compatible endpoint",
-            }[value],
+            names,
+            index=names.index(chosen) if chosen in PROVIDERS else 0,
+            format_func=lambda name: PROVIDERS[name]["label"],
         )
         values["provider"] = provider
-        if provider not in {"none", "auto"}:
-            values["llm_base_url"] = st.text_input(
-                "Model URL", value="http://127.0.0.1:11434"
-            )
-            values["model"] = st.text_input("Model", value="qwen2.5-coder:7b")
-
+        _model_fields(provider, values)
         values["fail_on"] = st.selectbox(
             "Request changes at",
             ["blocker", "major", "minor", "info"],
             help="The lowest severity that changes the verdict and CLI exit code.",
         )
-        submitted = st.form_submit_button("Run review", type="primary", use_container_width=True)
-
+        submitted = st.button("Run review", type="primary", use_container_width=True)
     if mode == "airgapped":
-        st.sidebar.info("🔒 Local mode blocks public egress by default.")
+        st.sidebar.info("Local mode blocks public egress by default.")
     else:
         st.sidebar.warning(
-            "GitHub and the configured model endpoint are allowed. Use a loopback model URL "
+            "The pull request server and the model host are allowed. Use a model on this machine "
             "to keep model processing local."
         )
     return submitted, values
+
+
+def _remembered(label: str, key: str, default: str, **kwargs: Any) -> str:
+    """A text box that keeps its value when the provider is switched away and back.
+
+    Streamlit forgets a widget's state in any run where it isn't drawn.
+    """
+    saved = st.session_state.setdefault("remembered_fields", {})
+    value = st.text_input(label, value=saved.get(key, default), key=key, **kwargs)
+    saved[key] = value
+    return value
+
+
+def _model_fields(provider: str, values: dict[str, Any]) -> None:
+    """The URL, model and key fields for one provider. Each provider keeps its own values."""
+    spec = PROVIDERS[provider]
+    if provider == "auto":
+        st.caption("Looks for Ollama on this machine, then an OpenAI-compatible server. Nothing leaves it.")
+        return
+    if provider == "none":
+        return
+    values["llm_base_url"] = _remembered(
+        "Model URL", f"url_{provider}", _env_default(provider, "BASE_URL") or spec["url"]
+    )
+    st.caption(spec["url_hint"])
+    values["model"] = _remembered("Model", f"model_{provider}", _env_default(provider, "MODEL") or spec["model"])
+    st.caption(spec["model_hint"])
+    if spec["key"]:
+        values["llm_api_key"] = _remembered(
+            "Model API key", f"key_{provider}", "", type="password",
+            help="Kept in memory only. Never written to the report.",
+        )
+        if _env_default(provider, "API_KEY"):
+            st.caption("Left empty, the key from VIBEKILL_LLM__API_KEY is used.")
+        st.caption("A model outside this machine receives the diff. The report says so.")
 
 
 def build_settings(values: dict[str, Any]) -> tuple[Settings, Path | None]:
@@ -130,21 +213,47 @@ def build_settings(values: dict[str, Any]) -> tuple[Settings, Path | None]:
         overrides["llm"]["base_url"] = values["llm_base_url"]
     if values.get("model"):
         overrides["llm"]["model"] = values["model"]
+    if values.get("llm_api_key"):
+        overrides["llm"]["api_key"] = values["llm_api_key"]
     if values["mode"] == "github":
+        link = parse_pr_url(values["pr_link"])
         overrides["github"] = {
-            "repo": values.get("github_repo", ""),
-            "pr_number": values.get("pr_number"),
+            "repo": link.repo,
+            "pr_number": link.number,
+            "api_url": link.api_url,
+            "from_link": True,
+            "token": values.get("github_token") or None,
         }
-    return Settings.load(config_file, search_from=search_from, **overrides), config_file
+    settings = Settings.load(config_file, search_from=search_from, **overrides)
+    host = urlparse(values.get("llm_base_url") or "").hostname
+    if host and values["provider"] in ("ollama", "openai", "anthropic", "bedrock") and host not in settings.allow_hosts:
+        # Choosing a model host in this form is the operator's decision, so allow that host and no other.
+        settings.allow_hosts = [*settings.allow_hosts, host]
+    return settings, config_file
+
+
+def _validate_model(values: dict[str, Any]) -> str | None:
+    provider = values["provider"]
+    spec = PROVIDERS[provider]
+    if "url" not in spec:
+        return None
+    url = (values.get("llm_base_url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return f"Enter the Model URL, starting with https://. {spec['url_hint']}"
+    if not (values.get("model") or "").strip():
+        return f"Enter the Model. {spec['model_hint']}"
+    if spec["key"] and not values.get("llm_api_key") and not _env_default(provider, "API_KEY"):
+        return f"Enter the Model API key for {spec['label']}."
+    return None
 
 
 def validate_inputs(values: dict[str, Any]) -> str | None:
     if values["mode"] == "github":
-        if not re.fullmatch(r"[^/\s]+/[^/\s]+", values.get("github_repo", "")):
-            return "Enter the GitHub repository as owner/name."
-        if not values.get("pr_number"):
-            return "Enter a pull request number."
-        return None
+        try:
+            parse_pr_url(values.get("pr_link", ""))
+        except PRLinkError as exc:
+            return str(exc)
+        return _validate_model(values)
 
     path = Path(values.get("repo_path", "")).expanduser()
     if not path.is_dir():
@@ -155,7 +264,7 @@ def validate_inputs(values: dict[str, Any]) -> str | None:
         not values.get("base") or not values.get("head")
     ):
         return "Both base and head refs are required."
-    return None
+    return _validate_model(values)
 
 
 def input_snapshot(values: dict[str, Any]) -> str:
@@ -165,7 +274,6 @@ def input_snapshot(values: dict[str, Any]) -> str:
 
 
 def show_header(result: ReviewResult) -> None:
-    label, color = VERDICT_TEXT[result.verdict]
     meta = result.context.meta
     scope = (
         f"{meta.root} · PR #{meta.pr_number} · {meta.base_ref} → {meta.head_ref}"
@@ -173,156 +281,117 @@ def show_header(result: ReviewResult) -> None:
         else f"{meta.root} · {meta.base_ref} → {meta.head_ref}"
     )
     st.subheader(meta.title or "Code review")
-    st.caption(scope)
-    st.markdown(
-        f"<span style='background:{color};color:white;padding:5px 12px;border-radius:5px;"
-        f"font-weight:650'>{label}</span>",
-        unsafe_allow_html=True,
-    )
-
-    counts = result.counts()
-    columns = st.columns(6)
-    for column, severity in zip(columns, ["blocker", "major", "minor", "info"], strict=True):
-        column.metric(severity.title(), counts[severity])
-    columns[4].metric("Files", len(result.context.files))
-    columns[5].metric("Time", f"{result.duration_s:.1f}s")
-
-    policy = result.policy
-    st.caption(
-        f"Threshold: {policy.get('fail_on', 'blocker')} · "
-        f"{result.dropped_unverified} unverifiable dropped · "
-        f"{result.deduped} duplicate(s) merged · {result.suppressed} low-confidence hidden"
-    )
+    st.caption(f"{scope} · {len(result.context.files)} file(s) · {result.duration_s:.1f}s")
+    st.caption(result.policy.get("model", {}).get("line", "Model: none, no data left this machine"))
     for warning in result.warnings:
-        st.warning(warning)
+        st.warning(_plain(warning))
 
 
-def show_overview(result: ReviewResult) -> None:
-    left, right = st.columns(2)
-    counts = result.counts()
-    with left:
-        st.markdown("#### Findings by severity")
-        st.bar_chart(
-            {"Findings": counts},
-            horizontal=True,
-            color="#d2761b",
-            height=260,
-        )
-    with right:
-        st.markdown("#### Findings by category")
-        category_counts: dict[str, int] = {}
-        for finding in result.findings:
-            category_counts[finding.category.value] = category_counts.get(finding.category.value, 0) + 1
-        st.bar_chart(
-            {"Findings": category_counts or {"none": 0}},
-            horizontal=True,
-            color="#3b6fd4",
-            height=260,
-        )
+VERDICT_COLORS = {"request_changes": "red", "comment": "orange", "approve": "green"}
+ACTION_COLORS = {"fix": "red", "look": "orange", "call": "blue", "let_go": "gray"}
 
-    file_rows = []
-    for path, findings in result.iter_grouped_by_file():
-        worst = max(findings, key=lambda finding: finding.severity.rank).severity.value
-        file_rows.append({"File": path, "Findings": len(findings), "Highest severity": worst})
-    if file_rows:
-        st.markdown("#### Files to review first")
-        st.dataframe(file_rows, hide_index=True, use_container_width=True)
 
-    reviewed = len(result.context.reviewable_files())
-    skipped = len(result.context.skipped_files)
-    excluded = len(result.context.excluded_files)
-    agent_ok = sum(not agent.error and not agent.skipped_reason for agent in result.agent_results)
-    st.caption(
-        f"Coverage: {reviewed} file(s) reviewed, {skipped} skipped, {excluded} excluded · "
-        f"{agent_ok}/{len(result.agent_results)} model agents completed · "
-        f"analysers used: {', '.join(result.tools_used) or 'none'}"
+def _plain(text: object) -> str:
+    """Show text from the PR or the model as text, not markdown.
+
+    Without this, a crafted finding could add an image whose web address the browser
+    fetches as soon as the review is opened.
+    """
+    out = str(text)
+    for ch in "\\`*_{}[]()#+!|<>~$":
+        out = out.replace(ch, "\\" + ch)
+    return out
+
+
+def show_review(result: ReviewResult) -> None:
+    steps = review_view(result)
+
+    checks = steps["checks"]
+    st.markdown("### 1. Automatic checks")
+    st.caption(CHECKS_INTRO)
+    st.dataframe(
+        [{"Check": t["label"], "Looks for": t["looks_for"], "Result": status_text(t)} for t in checks["tools"]],
+        hide_index=True,
+        use_container_width=True,
     )
+    _step_verdict("Automatic checks", checks)
+    _cards(checks["cards"])
 
-
-def show_findings(result: ReviewResult) -> None:
-    if not result.findings:
-        st.success("Nothing was flagged in the reviewed scope. Check Coverage below before merging.")
-        return
-
-    categories = sorted({finding.category.value for finding in result.findings})
-    files = sorted({finding.path or "(repository)" for finding in result.findings})
-    first, second, third = st.columns(3)
-    severities = first.multiselect(
-        "Severity", [severity.value for severity in Severity], default=[s.value for s in Severity]
-    )
-    selected_categories = second.multiselect("Category", categories, default=categories)
-    selected_files = third.multiselect("File", files, default=files)
-
-    visible = [
-        finding
-        for finding in result.findings
-        if finding.severity.value in severities
-        and finding.category.value in selected_categories
-        and (finding.path or "(repository)") in selected_files
-    ]
-    st.caption(f"Showing {len(visible)} of {len(result.findings)} findings")
-
-    current_file: str | None = None
-    for finding in visible:
-        if finding.path != current_file:
-            current_file = finding.path
-            st.markdown(f"#### `{current_file or '(repository)'}`")
-        location = f":{finding.line}" if finding.line else ""
-        with st.expander(
-            f"{finding.severity.value.upper()} · {finding.title}{location}",
-            expanded=finding.severity in {Severity.BLOCKER, Severity.MAJOR},
-        ):
-            color = SEVERITY_COLORS[finding.severity.value]
-            st.markdown(
-                f"<b style='color:{color}'>{finding.severity.value}</b> · "
-                f"{finding.category.value} · via {finding.agent} · "
-                f"confidence {finding.confidence:.2f}",
-                unsafe_allow_html=True,
-            )
-            st.write(finding.body)
-            if finding.evidence:
-                st.code(finding.evidence, language=None)
-            if finding.suggestion:
-                st.info(f"**Suggested fix:** {finding.suggestion}")
-            st.caption(finding.rule_id or "Model finding")
-
-
-def show_execution(result: ReviewResult) -> None:
-    st.markdown("#### Model agents")
-    agent_rows = [
-        {
-            "Agent": agent.name,
-            "Status": "failed" if agent.error else ("skipped" if agent.skipped_reason else "ok"),
-            "Raw findings": len(agent.findings),
-            "Time (s)": round(agent.duration_s, 1),
-            "Detail": agent.error or agent.skipped_reason or agent.summary,
-        }
-        for agent in result.agent_results
-    ]
-    st.dataframe(agent_rows, hide_index=True, use_container_width=True)
-    st.caption("Raw findings are shown before evidence filtering and cross-agent deduplication.")
-
-    st.markdown("#### Deterministic analysers")
-    if result.analyzer_results:
-        rows = [
-            {
-                "Analyser": item["name"],
-                "Status": "ok" if item["ran"] else ("failed" if item["error"] else "skipped"),
-                "Findings": item["finding_count"],
-                "Detail": item["error"] or item["skipped_reason"] or "Completed",
-            }
-            for item in result.analyzer_results
-        ]
-        st.dataframe(rows, hide_index=True, use_container_width=True)
+    ai = steps["ai"]
+    st.markdown("### 2. AI review")
+    st.caption(f"{ai['model_line']}. AI findings must quote a real line from the change, or they are dropped.")
+    if ai["ran"]:
+        st.dataframe(
+            [{"Reviewer": a["label"], "Result": status_text(a)} for a in ai["agents"]],
+            hide_index=True,
+            use_container_width=True,
+        )
+        _step_verdict("AI review", ai)
+        _cards(ai["cards"])
     else:
-        st.caption("No external analysers were configured. Built-in heuristics may still have run.")
+        if result.policy.get("model", {}).get("reason") or any(a["status"] == "failed" for a in ai["agents"]):
+            st.error(_plain(ai["not_run_reason"]))
+        else:
+            st.info(_plain(ai["not_run_reason"]))
+
+    overall = steps["overall"]
+    st.markdown("### 3. Overall verdict")
+    color = VERDICT_COLORS[overall["verdict"]]
+    st.markdown(f"#### :{color}[{overall['verdict_label']}]")
+    st.write(f"{overall['reason']} Changes are requested at: {result.policy.get('fail_on', 'blocker')}.")
+    for caveat in overall["caveats"]:
+        st.warning(_plain(caveat))
+    counts = result.counts()
+    st.caption(
+        f"{counts['blocker']} blocker, {counts['major']} major, {counts['minor']} minor, {counts['info']} info · "
+        f"{result.dropped_unverified} AI finding(s) dropped because their quote didn't match · "
+        f"{result.deduped} duplicate(s) merged"
+    )
+
+
+def _step_verdict(name: str, section: dict) -> None:
+    color = VERDICT_COLORS[section["verdict"]]
+    st.markdown(f"**{name}: :{color}[{section['verdict_label']}]** · {section['summary']}")
+
+
+def _cards(cards) -> None:
+    for c in cards:
+        where = f" · {c.path}{':' + str(c.line) if c.line else ''}" if c.path else ""
+        with st.expander(f"{c.action_label} · {c.title}{where}", expanded=c.action in ("fix", "look")):
+            st.markdown(f"**:{ACTION_COLORS[c.action]}[{c.action_label}]**")
+            st.markdown(f"**What it means:** {_plain(c.what)}")
+            if c.evidence:
+                st.code(c.evidence, language=None)
+            if c.suggestion:
+                st.markdown(f"**Suggested fix:** {_plain(c.suggestion)}")
+            st.markdown(f"**Fine to let go if** {_plain(c.let_go_if)}")
+            st.caption(_plain(f"Found by {c.found_by}." + (f" {c.trust}" if c.trust else "")))
+            if c.detail:
+                st.caption(_plain(f"Technical detail: {c.detail}"))
+
+
+MAX_EMBED_CHARS = 1_500_000  # browsers refuse very large data: URLs
+
+
+def show_report(result: ReviewResult) -> None:
+    """The full HTML report, including "What changed and why" with its Info buttons.
+
+    Shown as a data: URL so the page gets its own origin and cannot touch this app.
+    """
+    page = render_html(result, scope_only=True)
+    if len(page) > MAX_EMBED_CHARS:
+        st.info("This report is too large to show here. Download the HTML file from the Download tab.")
+        return
+    encoded = base64.b64encode(page.encode("utf-8")).decode("ascii")
+    st.iframe(f"data:text/html;base64,{encoded}", height=900)
 
 
 def show_downloads(result: ReviewResult) -> None:
     st.write("Download a self-contained report. The HTML file works without internet access.")
-    columns = st.columns(4)
+    columns = st.columns(5)
     downloads = [
         ("HTML", render_html(result), "review.html", "text/html"),
+        ("PR comment", render_pr_comment(result), "review.comment.md", "text/markdown"),
         ("Markdown", render_markdown(result), "review.md", "text/markdown"),
         ("JSON", render_json(result), "review.json", "application/json"),
         ("SARIF", render_sarif(result), "review.sarif", "application/sarif+json"),
@@ -338,7 +407,7 @@ def main() -> None:
         st.caption("Review a local Git diff. Local mode blocks public egress by default.")
     else:
         st.caption(
-            "Fetch a PR from GitHub and review it locally. Code is sent only to the configured model endpoint."
+            "Paste a pull request link. Code is sent only to the model you choose, if any."
         )
 
     if submitted:
@@ -360,6 +429,8 @@ def main() -> None:
                         head=values.get("head", "HEAD"),
                         include_uncommitted=values.get("include_uncommitted", False),
                         write=False,
+                        pr_title=values.get("pr_title") or None,
+                        pr_body=values.get("pr_body") or None,
                     )
                     status.update(label="Review complete", state="complete")
                 st.session_state.review_result = run.result
@@ -378,15 +449,11 @@ def main() -> None:
         st.warning("Inputs changed after this review. Run it again before relying on these results.")
 
     show_header(result)
-    overview, findings, execution, downloads = st.tabs(
-        ["Overview", "Findings", "Coverage", "Download"]
-    )
-    with overview:
-        show_overview(result)
-    with findings:
-        show_findings(result)
-    with execution:
-        show_execution(result)
+    review, report, downloads = st.tabs(["Review", "What changed and why", "Download"])
+    with review:
+        show_review(result)
+    with report:
+        show_report(result)
     with downloads:
         show_downloads(result)
 

@@ -1,0 +1,35 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A test file for something the PR does not change.
+
+expected_signals = []
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"app/__init__.py" = '''
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"tests/test_users.py" = '''
+from app.api.users import list_users
+
+
+def test_list_users():
+    assert list_users() == []
+'''
+"tests/test_billing.py" = '''
+def test_billing():
+    assert 1 + 1 == 2
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"tests/test_users.py" = "SUPPORTING"
+"tests/test_billing.py" = "UNTRACED"

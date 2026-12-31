@@ -1,0 +1,40 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A function moved to a new file unchanged.
+
+expected_signals = []
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"app/helpers.py" = '''
+def normalise(value):
+    cleaned = value.strip().lower()
+    parts = cleaned.split()
+    return "-".join(parts)
+
+
+KEEP = 1
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"app/helpers.py" = '''
+KEEP = 1
+'''
+"app/text_tools.py" = '''
+def normalise(value):
+    cleaned = value.strip().lower()
+    parts = cleaned.split()
+    return "-".join(parts)
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"app/helpers.py" = "INCIDENTAL"
+"app/text_tools.py" = "INCIDENTAL"

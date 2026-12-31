@@ -27,3 +27,6 @@ vibekill.toml
 .idea/
 *.swp
 .DS_Store
+
+# Real PRs used for evaluation may be proprietary
+eval/real/
