@@ -8,6 +8,12 @@ from typer.testing import CliRunner
 
 from vibekill.cli import app
 
+
+def _plain(text):
+    """Help text without colour codes, which CI turns on."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
 ROOT = Path(__file__).resolve().parent.parent
 README = (ROOT / "README.md").read_text()
 GUIDE = (ROOT / "docs" / "QUICKSTART.md").read_text()
@@ -27,8 +33,8 @@ def test_nothing_tells_people_to_install_from_pypi_yet():
 
 def test_every_flag_in_the_guide_exists():
     help_text = {
-        "review": CliRunner().invoke(app, ["review", "--help"], terminal_width=200).output,
-        "ui": CliRunner().invoke(app, ["ui", "--help"], terminal_width=200).output,
+        "review": _plain(CliRunner().invoke(app, ["review", "--help"], terminal_width=200).output),
+        "ui": _plain(CliRunner().invoke(app, ["ui", "--help"], terminal_width=200).output),
     }
     for command, flags in (("review", re.findall(r"vibekill review ([^\n`]+)", GUIDE)),
                            ("ui", re.findall(r"vibekill ui ([^\n`]+)", GUIDE))):

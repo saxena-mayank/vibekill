@@ -11,6 +11,12 @@ from typer.testing import CliRunner
 from vibekill.cli import app
 from vibekill.settings import Settings
 
+
+def _plain(text):
+    """Help text without colour codes, which CI turns on."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "SECURITY.md", *sorted((ROOT / "docs").glob("*.md")),
         ROOT / "eval" / "README.md"]
@@ -46,7 +52,7 @@ def test_relative_links_in_the_docs_point_at_real_files():
 
 
 def test_every_command_line_flag_the_docs_show_exists():
-    helps = {name: CliRunner().invoke(app, [name, "--help"], terminal_width=200).output
+    helps = {name: _plain(CliRunner().invoke(app, [name, "--help"], terminal_width=200).output)
              for name in ("review", "ui", "serve", "doctor")}
     everything = " ".join(helps.values())
     missing = []

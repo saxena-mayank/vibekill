@@ -19,8 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Oldest and newest supported. The middle version rarely breaks alone,
-        # and keeping the matrix small keeps PR feedback fast.
+        # Oldest and newest supported versions.
         python: ["3.13", "3.14"]
     # 3.14 is experimental for now: it can fail without failing the build.
     continue-on-error: ${{ matrix.python == '3.14' }}
