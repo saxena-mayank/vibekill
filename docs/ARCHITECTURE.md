@@ -50,7 +50,7 @@ Four constraints shaped nearly every decision:
 └──────────────────────────┬──────────────────────────────────────┘
                            ▼
 ┌─ 5 · Sinks ─────────────────────────────────────────────────────┐
-│  markdown · HTML · JSON · SARIF · GitHub review                 │
+│  markdown · HTML · JSON · SARIF · PR-comment body               │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -65,12 +65,14 @@ Four constraints shaped nearly every decision:
 | `sources.py` | `LocalGitSource`, `GitHubPRSource`. Both return `ReviewContext`. |
 | `analysis/heuristics.py` | Built-in checks. No external deps. |
 | `analysis/tools.py` | Wrappers for ruff, bandit, semgrep. |
-| `llm.py` | Local model client and JSON recovery. |
+| `rules/*.yaml` | vibekill's own semgrep rules. Each has test cases in `tests/semgrep/`. |
+| `llm.py` | Model client and JSON recovery: local, or an external host the operator allowed. |
+| `scope/` | PR comprehension: intent, file grouping, signals, explanations, questions, diff blocks. Pure functions of `ReviewContext`. |
 | `agents/base.py` | The shared agent loop: chunk, prompt, parse. |
 | `agents/*.py` | One file per agent: prompt, evidence filter, severity cap. |
 | `graph.py` | LangGraph orchestrator. |
 | `aggregate.py` | Evidence gate, dedup, severity policy, verdict. |
-| `report/` | Renderers and the HTML template. |
+| `report/` | Renderers and the HTML template. `scope_report.py` builds the "what changed and why" view used by both the HTML and the PR comment. |
 | `pipeline.py` | `run_review`, the single entry point. |
 | `cli.py` / `api.py` / `ui.py` | The three surfaces. All call `run_review`. |
 
@@ -101,8 +103,9 @@ Two reasons this ordering is load-bearing:
   triaging a rule-engine hit ("is this reachable, does it matter here, what is the
   real fix?") is much easier and plays to what a language model is good at.
 - The tool must work with the model off. `--provider none` is a supported
-  configuration, and the built-in heuristics are the only analyser guaranteed to
-  exist in a locked-down install, since nobody there can `pip install semgrep`.
+  configuration. The built-in heuristics need nothing external. ruff, bandit and
+  semgrep ship with vibekill, and its semgrep rules are local files, so a locked-down
+  install gets them without a registry.
 
 This is the one layer with genuine parallelism: separate processes doing CPU work.
 
@@ -186,9 +189,22 @@ with tool corroboration, or as a security finding with verified evidence and
 confidence ≥ 0.75. Everything else is capped at `major` and tagged
 `capped-uncorroborated`.
 
+## Scope check
+
+A separate, deterministic pass over the same `ReviewContext` (`scope/`). It reads the
+declared intent (PR title and description, `--intent-file` markdown, commit subjects),
+puts each changed file in a group (CORE, SUPPORTING, INCIDENTAL, UNTRACED), computes
+signals such as formatting-only edits, moved code, files nothing else in the change uses
+and single-implementation abstractions, and turns them into questions for the author. It
+never changes the verdict or the exit code. A model, if present, may add one sentence per
+file, kept only if it quotes a line the change added. Output is the `comprehension`
+section of the JSON report and the "What changed and why" view.
+
 ## Layer 5 — sinks
 
-Four renderers over one `ReviewResult`, so terminal and HTML cannot disagree.
+Five renderers over one `ReviewResult` (Markdown, HTML, JSON, SARIF and a PR-comment
+body), so terminal and HTML cannot disagree. The report reads in three steps: automatic
+checks, then the AI review, then the overall verdict (`report/guidance.py`).
 HTML is self-contained — inline styles, no external assets — because the report
 often has to open from a share drive on a machine with no network. SARIF exists so
 connected deployments get inline PR annotations through GitHub's own code scanning
@@ -235,6 +251,7 @@ auditable.
 - **A source** → implement `fetch() -> ReviewContext`, add to `build_source`.
 - **A tool** → a runner returning `ToolOutcome`, register in `RUNNERS`.
 - **Synchronous local API** → one review per process; callers own queuing.
+- **A scope signal** → one function in `scope/signals.py` returning `Signal`s, plus a question in `scope/questions.py`.
 - **A report format** → a function plus an entry in `RENDERERS`.
 
 Details in [CONTRIBUTING.md](../CONTRIBUTING.md).
@@ -249,8 +266,9 @@ Roughly in the order I would do them:
    adopt vibekill without 4,000 opening findings.
 3. **Posting reviews to GitHub.** v0.1 fetches PRs and returns the report locally;
    it never writes comments or review state back to GitHub.
-4. **JS/TS AST checks** to match the Python ones. Today they get regex + agents.
+4. **More JS/TS checks.** Today they get regex checks, the starter semgrep rules and the
+   agents, but no AST checks in vibekill itself.
 5. **Semantic reinvention detection** with local embeddings over the repo.
-6. **Evaluation harness** — a labelled corpus of diffs with known defects, so
-   prompt changes can be measured instead of guessed at. This is what I would
-   build before tuning any prompt further.
+6. **Evaluation corpus for the agent prompts.** `eval/` measures the scope check only. A
+   labelled corpus of diffs with known defects would let prompt changes be measured
+   instead of guessed at.

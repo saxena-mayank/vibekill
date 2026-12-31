@@ -14,8 +14,10 @@ requires explicit local rule paths instead.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -38,6 +40,7 @@ class ToolOutcome:
         skipped_reason: str = "",
         error: str = "",
         duration_s: float = 0.0,
+        files_scanned: int = 0,
     ) -> None:
         self.name = name
         self.findings = findings or []
@@ -45,7 +48,7 @@ class ToolOutcome:
         self.skipped_reason = skipped_reason
         self.error = error
         self.duration_s = duration_s
-
+        self.files_scanned = files_scanned
     @property
     def ran(self) -> bool:
         return self.available and not self.skipped_reason and not self.error
@@ -58,6 +61,7 @@ class ToolOutcome:
             "skipped_reason": self.skipped_reason,
             "error": self.error,
             "finding_count": len(self.findings),
+            "files_scanned": self.files_scanned,
             "duration_s": round(self.duration_s, 2),
         }
 
@@ -75,13 +79,41 @@ def _run(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
+# vibekill's own semgrep rules, shipped inside the package.
+BUNDLED_RULES = Path(__file__).resolve().parent.parent / "rules"
+BUNDLED_LANGUAGES = {"python", "javascript", "typescript"}
+
+# Rules for scanning a PR snapshot, where the project's own ruff config isn't used. These
+# are ruff's long-standing defaults: real errors, not style. Pinned so a ruff upgrade
+# doesn't start reporting import order.
+RUFF_SNAPSHOT_RULES = "E4,E7,E9,F"
+
+
+def find_tool(name: str) -> str | None:
+    """Path to an analyser: first next to this Python, then on PATH.
+
+    ruff and bandit are installed with vibekill, so they sit beside its Python even when
+    that folder isn't on PATH (pipx, or a virtualenv that isn't activated).
+    """
+    here = Path(sys.executable).parent
+    for candidate in (here / name, here / f"{name}.exe"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which(name)
+
+
+def _root(context: ReviewContext) -> str:
+    """Where the changed files are on disk: the checkout, or the PR snapshot."""
+    return context.workdir or context.meta.root
+
+
 def _target_paths(context: ReviewContext, languages: Iterable[str]) -> list[str]:
     """Paths worth handing to a language-specific analyser."""
     wanted = set(languages)
     return [
         f.path
         for f in context.reviewable_files()
-        if f.language in wanted and Path(context.meta.root, f.path).is_file()
+        if f.language in wanted and Path(_root(context), f.path).is_file()
     ]
 
 
@@ -91,15 +123,20 @@ def _target_paths(context: ReviewContext, languages: Iterable[str]) -> list[str]
 
 
 def run_ruff(context: ReviewContext, settings: Settings) -> ToolOutcome:
-    if not shutil.which("ruff"):
-        return ToolOutcome("ruff", available=False, skipped_reason="ruff is not installed")
+    ruff = find_tool("ruff")
+    if not ruff:
+        return ToolOutcome("ruff", available=False, skipped_reason="ruff is not installed (reinstall vibekill)")
     paths = _target_paths(context, ["python"])
     if not paths:
         return ToolOutcome("ruff", skipped_reason="no Python files changed")
 
+    cmd = [ruff, "check", "--output-format", "json", "--no-cache", "--force-exclude"]
+    if context.workdir:
+        # --isolated: ignore any ruff config above the snapshot, e.g. one planted in /tmp.
+        cmd += ["--isolated", "--select", RUFF_SNAPSHOT_RULES]
     code, stdout, stderr = _run(
-        ["ruff", "check", "--output-format", "json", "--no-cache", "--force-exclude", *paths],
-        Path(context.meta.root),
+        [*cmd, *paths],
+        Path(_root(context)),
         settings.tools.timeout_s,
     )
     if code not in (0, 1):
@@ -114,7 +151,7 @@ def run_ruff(context: ReviewContext, settings: Settings) -> ToolOutcome:
                 body=item.get("message", "").strip(),
                 category=_ruff_category(rule),
                 severity=_ruff_severity(rule),
-                path=_relative(item.get("filename", ""), context.meta.root),
+                path=_relative(item.get("filename", ""), _root(context)),
                 line=(item.get("location") or {}).get("row"),
                 end_line=(item.get("end_location") or {}).get("row"),
                 agent="ruff",
@@ -123,19 +160,20 @@ def run_ruff(context: ReviewContext, settings: Settings) -> ToolOutcome:
                 confidence=0.95,
             )
         )
-    return ToolOutcome("ruff", findings)
+    return ToolOutcome("ruff", findings, files_scanned=len(paths))
 
 
 def run_bandit(context: ReviewContext, settings: Settings) -> ToolOutcome:
-    if not shutil.which("bandit"):
-        return ToolOutcome("bandit", available=False, skipped_reason="bandit is not installed")
+    bandit = find_tool("bandit")
+    if not bandit:
+        return ToolOutcome("bandit", available=False, skipped_reason="bandit is not installed (reinstall vibekill)")
     paths = _target_paths(context, ["python"])
     if not paths:
         return ToolOutcome("bandit", skipped_reason="no Python files changed")
 
     code, stdout, stderr = _run(
-        ["bandit", "-f", "json", "-q", *paths],
-        Path(context.meta.root),
+        [bandit, "-f", "json", "-q", *paths],
+        Path(_root(context)),
         settings.tools.timeout_s,
     )
     if code not in (0, 1):
@@ -153,7 +191,7 @@ def run_bandit(context: ReviewContext, settings: Settings) -> ToolOutcome:
             body=item.get("issue_text", ""),
             category=Category.SECURITY,
             severity=severity_map.get(str(item.get("issue_severity", "")).upper(), Severity.MINOR),
-            path=_relative(item.get("filename", ""), context.meta.root),
+            path=_relative(item.get("filename", ""), _root(context)),
             line=item.get("line_number"),
             evidence=(item.get("code") or "").strip()[:200],
             agent="bandit",
@@ -167,14 +205,48 @@ def run_bandit(context: ReviewContext, settings: Settings) -> ToolOutcome:
         )
         for item in payload.get("results", [])
     ]
-    return ToolOutcome("bandit", findings)
+    return ToolOutcome("bandit", _adjust_for_tests(findings, context), files_scanned=len(paths))
+
+
+# bandit rules whose pattern is normal in tests. The project's own bandit config usually
+# excludes tests, but that config isn't read, so do the same here.
+_NORMAL_IN_TESTS = {"B101"}  # assert is how pytest checks results
+_FIXTURE_IN_TESTS = {"B105", "B106", "B107"}  # fake passwords in test data
+
+
+def _adjust_for_tests(findings: list[Finding], context: ReviewContext) -> list[Finding]:
+    kept = []
+    for f in findings:
+        file_diff = context.file_by_path(f.path or "")
+        code = f.rule_id.split(".", 1)[-1]
+        if file_diff is not None and file_diff.is_test_file:
+            if code in _NORMAL_IN_TESTS:
+                continue
+            if code in _FIXTURE_IN_TESTS:
+                f.severity = Severity.INFO
+        kept.append(f)
+    return kept
 
 
 def run_semgrep(context: ReviewContext, settings: Settings) -> ToolOutcome:
-    if not shutil.which("semgrep"):
-        return ToolOutcome("semgrep", available=False, skipped_reason="semgrep is not installed")
+    semgrep = find_tool("semgrep")
+    if not semgrep:
+        return ToolOutcome(
+            "semgrep", available=False, skipped_reason="semgrep is not installed (reinstall vibekill)"
+        )
 
     configs = list(settings.tools.semgrep_configs)
+    targets = [f.path for f in context.reviewable_files()]
+    if settings.tools.semgrep_bundled_rules:
+        configs.insert(0, str(BUNDLED_RULES))
+        if not settings.tools.semgrep_configs:
+            # Only vibekill's rules: scan just the languages they cover, and skip the three
+            # seconds semgrep takes to start when there is nothing for them to read.
+            targets = [f.path for f in context.reviewable_files() if f.language in BUNDLED_LANGUAGES]
+            if not targets:
+                return ToolOutcome(
+                    "semgrep", skipped_reason="no Python, JavaScript or TypeScript files changed"
+                )
     if not configs:
         if settings.enforce_airgap:
             # `--config auto` sends languages, frameworks and the project URL to
@@ -191,17 +263,23 @@ def run_semgrep(context: ReviewContext, settings: Settings) -> ToolOutcome:
             )
         configs = ["auto"]
 
-    missing = [c for c in configs if c != "auto" and not Path(context.meta.root, c).exists() and not Path(c).exists()]
+    # Rules are the operator's own. Make them absolute, because the scan may run in a
+    # snapshot folder instead of the folder they were written relative to.
+    configs = [
+        str(Path(c).resolve()) if c != "auto" and not Path(_root(context), c).exists() and Path(c).exists() else c
+        for c in configs
+    ]
+    missing = [c for c in configs if c != "auto" and not Path(_root(context), c).exists() and not Path(c).exists()]
     if missing:
         return ToolOutcome("semgrep", skipped_reason=f"rule paths not found: {', '.join(missing)}")
 
-    cmd = ["semgrep", "--json", "--quiet", "--disable-version-check", "--metrics", "off"]
+    cmd = [semgrep, "--json", "--quiet", "--disable-version-check", "--metrics", "off"]
     for cfg in configs:
         cmd += ["--config", cfg]
-    cmd += [f.path for f in context.reviewable_files()]
+    cmd += targets
 
     try:
-        code, stdout, stderr = _run(cmd, Path(context.meta.root), settings.tools.timeout_s)
+        code, stdout, stderr = _run(cmd, Path(_root(context)), settings.tools.timeout_s)
     except subprocess.TimeoutExpired:
         return ToolOutcome("semgrep", error=f"timed out after {settings.tools.timeout_s}s")
     if code not in (0, 1):
@@ -213,6 +291,8 @@ def run_semgrep(context: ReviewContext, settings: Settings) -> ToolOutcome:
     for item in payload.get("results", []):
         extra = item.get("extra") or {}
         metadata = extra.get("metadata") or {}
+        path = _relative(item.get("path", ""), _root(context))
+        line = (item.get("start") or {}).get("line")
         findings.append(
             Finding(
                 title=(metadata.get("shortDescription") or item.get("check_id", "semgrep"))[:160],
@@ -221,17 +301,30 @@ def run_semgrep(context: ReviewContext, settings: Settings) -> ToolOutcome:
                 if "security" in str(metadata.get("category", "")).lower()
                 else Category.CORRECTNESS,
                 severity=severity_map.get(str(extra.get("severity", "")).upper(), Severity.MINOR),
-                path=_relative(item.get("path", ""), context.meta.root),
-                line=(item.get("start") or {}).get("line"),
+                path=path,
+                line=line,
                 end_line=(item.get("end") or {}).get("line"),
-                evidence=(extra.get("lines") or "").strip()[:200],
+                evidence=_matched_line(context, path, line),
                 agent="semgrep",
                 source="tool",
-                rule_id=str(item.get("check_id", "")),
+                rule_id=_rule_id(str(item.get("check_id", ""))),
                 confidence=0.9,
             )
         )
-    return ToolOutcome("semgrep", findings)
+    return ToolOutcome("semgrep", findings, files_scanned=len(targets))
+
+
+def _rule_id(check_id: str) -> str:
+    """Semgrep prefixes a rule's id with the folder it was loaded from. Drop that for ours."""
+    short = check_id.rsplit(".", 1)[-1]
+    return short if short.startswith("vibekill-") else check_id
+
+
+def _matched_line(context: ReviewContext, path: str, line: int | None) -> str:
+    """The code a rule matched. Semgrep's own output says "requires login" instead."""
+    file_diff = context.file_by_path(path)
+    text = file_diff.line_at(line) if file_diff and line else None
+    return (text or "").strip()[:200]
 
 
 # --------------------------------------------------------------------------- #
@@ -258,11 +351,11 @@ def run_tools(context: ReviewContext, settings: Settings) -> tuple[list[Finding]
         return [], [ToolOutcome(name, available=False, skipped_reason="tools disabled") for name in RUNNERS]
 
     selected = [name for name in RUNNERS if getattr(settings.tools, name, False)]
-    if context.mode == "github":
+    if context.mode == "github" and not context.workdir:
         return [], [
             ToolOutcome(
                 name,
-                skipped_reason="GitHub diff mode has no local checkout; filesystem analyzer unavailable",
+                skipped_reason="no files could be downloaded for this pull request, so there is nothing to scan",
             )
             for name in selected
         ]

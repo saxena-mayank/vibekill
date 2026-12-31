@@ -33,7 +33,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
 
       - name: Install build tooling
@@ -97,18 +97,18 @@ jobs:
             cp dist/vibekill-$V-py3-none-any.whl wheelhouse/
             sed \
               -e "s/__VERSION__/$V/g" \
-              -e "s/__PYTHON__/python3.12/g" \
-              -e "s/__PYTHON_VERSION__/3.12/g" \
-              -e "s/__PYTHON_TUPLE__/(3, 12)/g" \
-              -e "s/__BUNDLE_TAG__/py312-linux-x86_64/g" \
+              -e "s/__PYTHON__/python3.13/g" \
+              -e "s/__PYTHON_VERSION__/3.13/g" \
+              -e "s/__PYTHON_TUPLE__/(3, 13)/g" \
+              -e "s/__BUNDLE_TAG__/py313-linux-x86_64/g" \
               packaging/install.sh > wheelhouse/install.sh
             chmod +x wheelhouse/install.sh
             sed \
               -e "s/__VERSION__/$V/g" \
-              -e "s/__PYTHON_VERSION__/3.12/g" \
-              -e "s/__BUNDLE_TAG__/py312-linux-x86_64/g" \
+              -e "s/__PYTHON_VERSION__/3.13/g" \
+              -e "s/__BUNDLE_TAG__/py313-linux-x86_64/g" \
               packaging/BUNDLE_README.txt > wheelhouse/README.txt
-            tar -czf "dist/vibekill-$V-$name-py312-linux-x86_64.tar.gz" -C wheelhouse .
+            tar -czf "dist/vibekill-$V-$name-py313-linux-x86_64.tar.gz" -C wheelhouse .
             echo "$name: $(ls -1 wheelhouse/*.whl | wc -l) wheels"
           }
 
@@ -116,7 +116,7 @@ jobs:
           build_bundle offline-full "dist/vibekill-$V-py3-none-any.whl[ui]"
 
           # Prove the small archive installs without an index before publishing.
-          mkdir /tmp/offline && tar -xzf "dist/vibekill-$V-offline-py312-linux-x86_64.tar.gz" -C /tmp/offline
+          mkdir /tmp/offline && tar -xzf "dist/vibekill-$V-offline-py313-linux-x86_64.tar.gz" -C /tmp/offline
           sh /tmp/offline/install.sh /tmp/offline/venv
           /tmp/offline/venv/bin/vibekill version
 
@@ -193,7 +193,7 @@ jobs:
 
           \`\`\`bash
           mkdir vibekill-install
-          tar -xzf vibekill-$V-offline-py312-linux-x86_64.tar.gz -C vibekill-install
+          tar -xzf vibekill-$V-offline-py313-linux-x86_64.tar.gz -C vibekill-install
           sh vibekill-install/install.sh ~/.local/vibekill
           export PATH="\$HOME/.local/vibekill/bin:\$PATH"
           vibekill doctor      # confirms egress is blocked
@@ -201,8 +201,8 @@ jobs:
 
           | Bundle | Contents |
           |---|---|
-          | \`vibekill-$V-offline-py312-linux-x86_64.tar.gz\` | CLI and API. Python 3.12, Linux x86_64. |
-          | \`vibekill-$V-offline-full-py312-linux-x86_64.tar.gz\` | Adds the Streamlit UI. Python 3.12, Linux x86_64. |
+          | \`vibekill-$V-offline-py313-linux-x86_64.tar.gz\` | CLI and API. Python 3.13, Linux x86_64. |
+          | \`vibekill-$V-offline-full-py313-linux-x86_64.tar.gz\` | Adds the Streamlit UI. Python 3.13, Linux x86_64. |
 
           Compiled dependency wheels are Python-ABI and platform-specific. Build
           with \`make bundle\` on a matching machine for any other target.
@@ -213,5 +213,5 @@ jobs:
             --notes-file "$notes" \
             dist/vibekill-$V-py3-none-any.whl \
             dist/vibekill-$V.tar.gz \
-            dist/vibekill-$V-offline-py312-linux-x86_64.tar.gz \
-            dist/vibekill-$V-offline-full-py312-linux-x86_64.tar.gz
+            dist/vibekill-$V-offline-py313-linux-x86_64.tar.gz \
+            dist/vibekill-$V-offline-full-py313-linux-x86_64.tar.gz

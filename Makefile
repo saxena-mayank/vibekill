@@ -27,7 +27,7 @@ help:
 install:
 	python3 -m venv .venv
 	$(PIP) install -q --upgrade pip
-	$(PIP) install -e ".[ui,dev,analysers]"
+	$(PIP) install -e ".[ui,dev]"
 	@echo "done. activate with: source .venv/bin/activate"
 
 test:

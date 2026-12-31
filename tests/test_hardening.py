@@ -53,9 +53,11 @@ def test_changed_lines_exclude_unchanged_hunk_context():
 
 
 def test_github_token_falls_back_to_standard_environment(monkeypatch):
+    from vibekill.sources import github_token
+
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     settings = Settings(mode="github", llm={"provider": "none"})
-    assert settings.github.token == "test-token"
+    assert github_token(settings) == ("test-token", "GITHUB_TOKEN")
 
 
 def test_environment_overrides_repository_config(tmp_path, monkeypatch):
@@ -257,7 +259,7 @@ def test_public_allowlist_is_not_reported_as_airgapped():
     assert result.policy["network_guard_enabled"] is True
 
 
-def test_github_mode_skips_filesystem_analyzers_cleanly():
+def test_github_mode_without_downloaded_files_skips_filesystem_analyzers_cleanly():
     from conftest import make_context
     from vibekill.analysis.tools import run_tools
 
@@ -268,5 +270,5 @@ def test_github_mode_skips_filesystem_analyzers_cleanly():
 
     assert findings == []
     assert outcomes
-    assert all("no local checkout" in outcome.skipped_reason for outcome in outcomes)
+    assert all("nothing to scan" in outcome.skipped_reason for outcome in outcomes)
     assert all(not outcome.error for outcome in outcomes)

@@ -1,0 +1,34 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A real logic change in a file the PR never mentions.
+
+expected_signals = ["isolated_file:utils/date.py"]
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"utils/date.py" = '''
+def today():
+    return 1
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"utils/date.py" = '''
+def today():
+    return 1
+
+
+def parse_iso(text):
+    year, month, day = text.split("-")
+    return int(year), int(month), int(day)
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"utils/date.py" = "UNTRACED"

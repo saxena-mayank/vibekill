@@ -203,3 +203,13 @@ def test_detect_language_special_filenames():
     assert detect_language("ops/Makefile") == "make"
     assert detect_language("app/main.tsx") == "typescript"
     assert detect_language("README") == "text"
+
+
+
+def test_line_at_follows_changes_to_the_file_contents():
+    from vibekill.models import FileDiff
+
+    f = FileDiff(path="a.py", new_content="one\ntwo\n")
+    assert f.line_at(2) == "two"
+    f.new_content = "uno\ndos\ntres\n"
+    assert (f.line_at(2), f.line_at(3)) == ("dos", "tres")

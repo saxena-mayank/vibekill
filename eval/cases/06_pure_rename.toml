@@ -1,0 +1,37 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A file renamed with no edits, alongside the real change.
+
+expected_signals = []
+
+deleted = ["utils/old_name.py"]
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"utils/old_name.py" = '''
+def helper(a):
+    return a + 1
+
+
+VALUE = 3
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"utils/new_name.py" = '''
+def helper(a):
+    return a + 1
+
+
+VALUE = 3
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"utils/new_name.py" = "INCIDENTAL"

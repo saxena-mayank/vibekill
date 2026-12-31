@@ -249,6 +249,9 @@ def _corroborate(llm_findings: Sequence[Finding], deterministic: Sequence[Findin
 # --------------------------------------------------------------------------- #
 
 
+MIN_CONTAINED_QUOTE = 20
+
+
 def _dedup(findings: Sequence[Finding]) -> tuple[list[Finding], int]:
     """Merge findings describing the same defect.
 
@@ -309,7 +312,11 @@ def _same_defect(a: Finding, b: Finding) -> bool:
     # describing one defect differently" from "two real defects side by side".
     # Proximity and category cannot: those two cases look identical structurally.
     if a.evidence and b.evidence:
-        return _normalise_line(a.evidence) == _normalise_line(b.evidence)
+        qa, qb = _normalise_line(a.evidence), _normalise_line(b.evidence)
+        # A tool often quotes a few lines around the one a check quoted. If the shorter
+        # quote is long enough to be specific, being inside the longer one means same code.
+        shorter, longer = sorted((qa, qb), key=len)
+        return qa == qb or (len(shorter) >= MIN_CONTAINED_QUOTE and shorter in longer)
 
     return a.category is b.category or _title_similarity(a.title, b.title) >= 0.5
 
@@ -384,8 +391,13 @@ def decide_verdict(findings: Sequence[Finding], settings: Settings) -> Verdict:
     Advisory by design: the threshold is configurable, and the default only
     requests changes for findings the policy above has already vouched for.
     """
+    return verdict_for(findings, settings.fail_on)
+
+
+def verdict_for(findings: Sequence[Finding], fail_on: Severity) -> Verdict:
+    """The verdict for any set of findings, so the report can show one per section."""
     worst = max((f.severity for f in findings), key=lambda s: s.rank, default=Severity.INFO)
-    if worst.rank >= settings.fail_on.rank:
+    if worst.rank >= fail_on.rank:
         return Verdict.REQUEST_CHANGES
     if worst.rank >= Severity.MINOR.rank:
         return Verdict.COMMENT

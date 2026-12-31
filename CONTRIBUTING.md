@@ -15,9 +15,9 @@ Fork and clone the repository, then:
 ```bash
 cd vibekill
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[ui,dev,analysers]"
+pip install -e ".[ui,dev]"
 
-make test    # 100+ tests, under two seconds, no network
+make test    # 500+ tests, about a minute
 make lint
 make demo    # review a seeded repo full of deliberate defects
 ```
@@ -136,8 +136,8 @@ right. What has worked:
   a finding.
 
 Test prompt changes against `make demo` and the mock-model test before and after.
-There is no evaluation harness yet — building one is an open task and would make
-this much less guesswork.
+`eval/` scores the scope check (grouping and signals) against labelled diffs. There is no
+corpus for the agent prompts yet, so a prompt change is still checked by hand.
 
 ## Add a source
 
@@ -170,6 +170,23 @@ Register in `RUNNERS`. Requirements:
 - Use `_run()`, which applies the scrubbed environment.
 - Pass whatever offline flags the tool has. If it phones home and cannot be told
   not to, it does not belong in air-gapped mode.
+
+## Add a semgrep rule
+
+Rules live in `src/vibekill/rules/` (`python.yaml`, `javascript.yaml`). A rule needs three
+things, and a test fails if any is missing:
+
+1. The rule, with `metadata.category` (`security` or `correctness`) and a plain
+   `shortDescription`. Use `ERROR` only for problems that are nearly always real.
+2. Test cases in `tests/semgrep/`, in a file named like the rule file: a line under
+   `# ruleid: <id>` must be flagged, and a line under `# ok: <id>` must not. Include code that
+   looks similar but is fine. Run `semgrep --test --config src/vibekill/rules tests/semgrep`.
+3. An entry in `RULES` in `report/guidance.py`: a plain title, what it means, and when it is
+   fine to let go.
+
+Before sending a rule, run it over real code, not just your test cases. Copy a few installed
+packages outside any `.venv` folder (semgrep skips those) and read every hit. A rule that fires
+on code a reviewer would accept has to be narrowed.
 
 ## Testing
 
@@ -212,5 +229,6 @@ dedup, and a SQL pattern that missed f-strings.
 - JS/TS AST checks via `tree-sitter`, matching the Python ones.
 - The finding cache described in ARCHITECTURE.md's "Not built yet".
 - A baseline file so existing repos can adopt this incrementally.
-- The evaluation harness. Currently prompt tuning is guesswork, and this would fix
-  that for everyone.
+- A labelled corpus for the agent prompts, like the one in `eval/` for the scope check.
+  Prompt tuning is guesswork without it.
+- Real labelled pull requests for `eval/` (see `eval/README.md`).

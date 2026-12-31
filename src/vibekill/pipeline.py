@@ -11,17 +11,24 @@ write reports.
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .airgap import AirgapGuard, EgressBlocked, engage
 from .graph import review as run_graph
 from .llm import LLMClient, build_client
-from .models import ReviewResult
+from .models import Comprehension, Rationale, ReviewResult
 from .report import write_reports
+from .scope.explain import GROUP_TEXT, add_model_notes, explain_files
+from .scope.grouping import group_files
+from .scope.intent import build_intent, read_intent_files
+from .scope.questions import build_questions, check_rationale
+from .scope.signals import compute_signals
 from .settings import Settings
-from .sources import SourceError, build_source
+from .sources import SourceError, build_source, write_snapshot
 
 logger = logging.getLogger("vibekill.pipeline")
 
@@ -58,8 +65,14 @@ def run_review(
     write: bool = True,
     output_dir: Path | None = None,
     formats: list[str] | None = None,
+    pr_title: str | None = None,
+    pr_body: str | None = None,
+    intent_files: Sequence[Path | str] = (),
 ) -> ReviewRun:
     """Fetch, analyze, and render one review.
+
+    `pr_title`, `pr_body` and `intent_files` say what the change is for. Local git has
+    no PR description, so the caller passes it in; GitHub mode reads it from the API.
 
     Reviews are serialized because the air-gap guard patches process-global
     sockets. Run multiple service processes for parallel repository reviews.
@@ -74,6 +87,9 @@ def run_review(
             write=write,
             output_dir=output_dir,
             formats=formats,
+            pr_title=pr_title,
+            pr_body=pr_body,
+            intent_files=intent_files,
         )
 
 
@@ -87,8 +103,12 @@ def _run_review_locked(
     write: bool,
     output_dir: Path | None,
     formats: list[str] | None,
+    pr_title: str | None,
+    pr_body: str | None,
+    intent_files: Sequence[Path | str],
 ) -> ReviewRun:
     guard: AirgapGuard | None = None
+    snapshot: Path | None = None
     if settings.enforce_airgap:
         guard = engage(settings.allow_hosts)
         logger.info("air-gap engaged; allowed hosts: %s", ", ".join(sorted(guard.allow_hosts)))
@@ -108,12 +128,31 @@ def _run_review_locked(
             include_uncommitted=include_uncommitted,
         )
         context = source.fetch()
-
+        has_contents = any(f.new_content is not None for f in context.files)
+        if context.mode == "github" and settings.tools.enabled and has_contents:
+            # No local checkout: give the analysers a copy of the changed files.
+            snapshot = write_snapshot(context.files)
+            context.workdir = str(snapshot)
         if not context.reviewable_files():
             logger.warning("no reviewable files in this diff")
 
         client = build_client(settings.llm)
+        notes: list[str] = []
+        host = settings.llm_host()
+        if guard and settings.llm.provider != "none" and not guard.host_allowed(host):
+            notes.append(
+                f"Model host {host!r} is not in allow_hosts, so no model was used and nothing was "
+                "sent to it. The operator can allow it on the base branch or with VIBEKILL_ALLOW_HOSTS."
+            )
+        if settings.scope.enabled:
+            notes += _attach_scope(context, settings, client, pr_title, pr_body, intent_files)
         result = run_graph(context, settings, client=client)
+        result.policy["model"] = client.disclosure()
+        if client.reason:
+            # The UI hides the terminal, so this is often the only place a person running a
+            # service would see why the model was dropped.
+            logger.warning("AI review did not run: %s", client.reason)
+        result.warnings.extend(notes + context.notes)
 
         result.warnings.extend(settings.config_warnings)
         run = ReviewRun(result=result)
@@ -137,8 +176,61 @@ def _run_review_locked(
 
         return run
     finally:
+        if snapshot is not None:
+            shutil.rmtree(snapshot, ignore_errors=True)
         if guard is not None:
             guard.release()
+
+
+def _attach_scope(
+    context,
+    settings: Settings,
+    client: LLMClient,
+    pr_title: str | None,
+    pr_body: str | None,
+    intent_files: Sequence[Path | str],
+) -> list[str]:
+    """Work out the intent, group the files and store both. Returns warnings."""
+    meta = context.meta
+    # Locally, meta.title is just the last commit subject, which commit_subjects has.
+    title = pr_title if pr_title is not None else (meta.title if context.mode == "github" else "")
+    body = pr_body if pr_body is not None else meta.description
+    texts, read_notes = read_intent_files(intent_files)
+    intent = build_intent(
+        title=title,
+        body=body,
+        intent_texts=texts,
+        commit_subjects=meta.commit_subjects,
+    )
+    intent.notes.extend(read_notes)
+    files, notes = group_files(context, intent, settings.scope.core_min_score)
+    signals = compute_signals(
+        context,
+        files,
+        max_files=settings.scope.max_files_advisory,
+        max_lines=settings.scope.max_lines_advisory,
+    )
+    explain_files(files, context)
+    kept, dropped, error = add_model_notes(files, context, client)
+    if error:
+        notes.append(error)
+    if dropped:
+        notes.append(f"{dropped} model sentence(s) were dropped because their quote was not in the change.")
+    if settings.scope.check_rationale:
+        rationale = check_rationale(body, files)
+    else:
+        rationale = Rationale(note="The rationale check is turned off.")
+    context.comprehension = Comprehension(
+        intent=intent,
+        files=files,
+        signals=signals,
+        questions=build_questions(files, signals, rationale),
+        rationale=rationale,
+        notes=notes,
+        group_text=dict(GROUP_TEXT),
+        model_line=client.disclosure()["line"],
+    )
+    return list(read_notes)
 
 
 def probe_model(settings: Settings) -> LLMClient:

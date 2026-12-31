@@ -1,0 +1,77 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# An endpoint with eleven unrelated new modules.
+
+expected_signals = ["size_vs_intent", "isolated_file:services/svc_00.py", "isolated_file:services/svc_01.py", "isolated_file:services/svc_02.py", "isolated_file:services/svc_03.py", "isolated_file:services/svc_04.py", "isolated_file:services/svc_05.py", "isolated_file:services/svc_06.py", "isolated_file:services/svc_07.py", "isolated_file:services/svc_08.py", "isolated_file:services/svc_09.py", "isolated_file:services/svc_10.py"]
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"app/__init__.py" = '''
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"services/svc_00.py" = '''
+def run_00():
+    return 0
+'''
+"services/svc_01.py" = '''
+def run_01():
+    return 1
+'''
+"services/svc_02.py" = '''
+def run_02():
+    return 2
+'''
+"services/svc_03.py" = '''
+def run_03():
+    return 3
+'''
+"services/svc_04.py" = '''
+def run_04():
+    return 4
+'''
+"services/svc_05.py" = '''
+def run_05():
+    return 5
+'''
+"services/svc_06.py" = '''
+def run_06():
+    return 6
+'''
+"services/svc_07.py" = '''
+def run_07():
+    return 7
+'''
+"services/svc_08.py" = '''
+def run_08():
+    return 8
+'''
+"services/svc_09.py" = '''
+def run_09():
+    return 9
+'''
+"services/svc_10.py" = '''
+def run_10():
+    return 10
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"services/svc_00.py" = "UNTRACED"
+"services/svc_01.py" = "UNTRACED"
+"services/svc_02.py" = "UNTRACED"
+"services/svc_03.py" = "UNTRACED"
+"services/svc_04.py" = "UNTRACED"
+"services/svc_05.py" = "UNTRACED"
+"services/svc_06.py" = "UNTRACED"
+"services/svc_07.py" = "UNTRACED"
+"services/svc_08.py" = "UNTRACED"
+"services/svc_09.py" = "UNTRACED"
+"services/svc_10.py" = "UNTRACED"

@@ -21,8 +21,9 @@ jobs:
       matrix:
         # Oldest and newest supported. The middle version rarely breaks alone,
         # and keeping the matrix small keeps PR feedback fast.
-        python: ["3.11", "3.13"]
-
+        python: ["3.13", "3.14"]
+    # 3.14 is experimental for now: it can fail without failing the build.
+    continue-on-error: ${{ matrix.python == '3.14' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,11 +70,12 @@ jobs:
           import glob, sys, zipfile
           wheel = glob.glob("dist/*.whl")[0]
           names = zipfile.ZipFile(wheel).namelist()
-          required = "vibekill/report/template.html"
           print(f"{wheel}: {len(names)} entries")
-          if required not in names:
-              sys.exit(f"missing from wheel: {required}")
-          print(f"OK  {required}")
+          for required in ("report/template.html", "report/review_steps.html", "report/scope_section.html",
+                           "report/icon.svg", "rules/python.yaml", "rules/javascript.yaml"):
+              if f"vibekill/{required}" not in names:
+                  sys.exit(f"missing from wheel: vibekill/{required}")
+              print(f"OK  vibekill/{required}")
           PY
 
       - name: Smoke test the installed wheel
@@ -96,25 +98,31 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
 
-      - run: pip install -e ".[dev,analysers]"
+      - run: pip install -e ".[dev]"
 
       - name: Review this PR
         # Advisory: never fails the build on findings. Raise fail_on once the
         # signal has been trusted for a while.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          VIBEKILL_PR_TITLE: ${{ github.event.pull_request.title }}
+          VIBEKILL_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           vibekill review \
-            --base origin/${{ github.base_ref }} \
+            --base "origin/$BASE_REF" \
             --head HEAD \
             --provider none \
-            --format markdown,sarif \
+            --format markdown,sarif,html,pr-comment \
             --fail-on blocker || true
 
       - name: Publish to the job summary
         if: always()
-        run: cat .vibekill/review.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: |
+          cat .vibekill/review.md >> "$GITHUB_STEP_SUMMARY" || true
+          cat .vibekill/review.comment.md >> "$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
         if: always()

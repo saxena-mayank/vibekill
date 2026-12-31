@@ -186,6 +186,19 @@ class TestComplexityAndRedundancy:
         matches = find(context, "vibekill.redundancy.duplicate_block")
         assert matches, "an exact copy-paste of six statements should be reported"
 
+    def test_a_long_copied_block_is_one_finding(self):
+        block = [f"    value_{i} = compute_{i}(source, limit)" for i in range(12)]
+        context = make_context("app/x.py", ["def a():", *block, "def b():", *block])
+        matches = find(context, "vibekill.redundancy.duplicate_block")
+        assert len(matches) == 1, [m.line for m in matches]
+        assert matches[0].line == 15 and matches[0].end_line == 26  # the whole second copy
+
+    def test_two_separate_copies_are_two_findings(self):
+        one = [f"    first_{i} = load_{i}(source)" for i in range(6)]
+        two = [f"    second_{i} = save_{i}(target)" for i in range(6)]
+        lines = ["def a():", *one, *two, "def b():", *one, "    x = 1", "    y = 2", "def c():", *two]
+        assert len(find(make_context("app/x.py", lines), "vibekill.redundancy.duplicate_block")) == 2
+
     def test_interleaved_comments_do_not_hide_duplication(self):
         """Generated code narrates every line; that must not defeat detection."""
         block = [

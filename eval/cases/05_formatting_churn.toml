@@ -1,0 +1,59 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# A real change plus three files that only had spacing reformatted.
+
+expected_signals = []
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"app/models.py" = '''
+def total(a,b):
+    return a+b
+
+
+LIMITS = {
+    "a": 1,
+    "b": 2
+}
+'''
+"app/config.py" = '''
+DEBUG=False
+NAMES=['x','y']
+'''
+"app/utils.py" = '''
+def pick(items,key):
+    return [i[key] for i in items]
+'''
+
+[head]
+"app/api/users.py" = '''
+def list_users():
+    return []
+'''
+"app/models.py" = '''
+def total(a, b):
+    return a + b
+
+
+LIMITS = {
+    "a": 1,
+    "b": 2,
+}
+'''
+"app/config.py" = '''
+DEBUG = False
+NAMES = ['x', 'y']
+'''
+"app/utils.py" = '''
+def pick(items, key):
+    return [i[key] for i in items]
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"app/models.py" = "INCIDENTAL"
+"app/config.py" = "INCIDENTAL"
+"app/utils.py" = "INCIDENTAL"

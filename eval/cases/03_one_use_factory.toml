@@ -1,0 +1,36 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# An endpoint wrapped in a factory that builds one kind of object.
+
+expected_signals = ["single_implementation:app/factory.py"]
+
+[case]
+synthetic = true
+title = "Add GET /users endpoint"
+body = "Adds the users endpoint."
+
+[base]
+"app/__init__.py" = '''
+'''
+
+[head]
+"app/api/users.py" = '''
+from app.factory import UserRepositoryFactory
+
+
+def list_users():
+    return UserRepositoryFactory().create().all()
+'''
+"app/factory.py" = '''
+class Repo:
+    def all(self):
+        return []
+
+
+class UserRepositoryFactory:
+    def create(self):
+        return Repo()
+'''
+
+[expected]
+"app/api/users.py" = "CORE"
+"app/factory.py" = "CORE"

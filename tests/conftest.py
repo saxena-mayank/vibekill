@@ -51,6 +51,13 @@ def make_context(
     )
 
 
+@pytest.fixture(autouse=True)
+def semgrep_off_unless_asked(request, monkeypatch):
+    """semgrep costs about three seconds a run, so only tests marked uses_semgrep pay for it."""
+    if request.node.get_closest_marker("uses_semgrep") is None:
+        monkeypatch.setenv("VIBEKILL_TOOLS__SEMGREP", "false")
+
+
 @pytest.fixture
 def settings() -> Settings:
     """Settings with the model disabled, so tests never touch the network."""

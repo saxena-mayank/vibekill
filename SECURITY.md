@@ -42,6 +42,11 @@ timeline will be agreed based on severity.
   hosts.
 - **For the strongest boundary, use `docker run --network none`.** The Python
   guard cannot sandbox an arbitrary external analyzer process.
+- **An external model sends the diff to that host.** It is off by default and only works if
+  the operator lists the host in `allow_hosts`. Set `llm.provider`, `llm.base_url`,
+  `llm.api_key` and `allow_hosts` on the base branch, in CI environment variables, or in a
+  file named by `VIBEKILL_ADMIN_CONFIG`. A PR cannot change them. Keep the API key in a CI
+  secret. Every report states which model ran, and errors and logs are scrubbed of the key.
 - **Keep the FastAPI service on loopback.** It has no built-in authentication and
   accepts repository paths on the server. See [docs/API.md](docs/API.md).
 - **Treat reports as source code.** They may contain quoted lines, discovered

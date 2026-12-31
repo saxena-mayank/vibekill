@@ -1,0 +1,58 @@
+<section class="scope" aria-labelledby="scope-heading">
+  <h2 id="scope-heading">What changed and why</h2>
+
+  <p class="sub">{{ scope.intent_line }} {{ scope.files }} file(s), +{{ scope.added }}/-{{ scope.removed }}.
+    Advisory only: these are questions for the author, not a verdict.</p>
+  <div class="chips">
+    {% for g in scope.groups %}<span class="chip {{ g.css }}">{{ g.name }} {{ g.count }}</span>{% endfor %}
+  </div>
+  {% if scope.questions %}
+  <div class="panel questions">
+    <h3>Questions for the author</h3>
+    <ul>{% for q in scope.questions %}<li>{{ q }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  {% for text in scope.overall %}<aside class="note">{{ text }}</aside>{% endfor %}
+  {% for text in scope.notes %}<aside class="note">{{ text }}</aside>{% endfor %}
+  {% for g in scope.groups %}
+  <details class="group {{ g.css }}"{% if g.open %} open{% endif %}>
+    <summary><span class="group-title">{{ g.title }}</span><span class="count">{{ g.count }}</span></summary>
+    <div class="group-body">
+      <p class="sub">{{ g.text }}</p>
+      {% for f in g.files %}
+      <details class="file">
+        <summary><span class="path">{{ f.path }}</span><span class="what">{{ f.what }}</span>
+          <span class="delta">+{{ f.added }} -{{ f.removed }}</span></summary>
+        <div class="file-body">
+          <p class="why">{{ f.why }}</p>
+          {% if f.model_note %}<p class="model-note"><strong>Model suggestion:</strong> {{ f.model_note }}</p>{% endif %}
+          {% for s in f.signals %}<p class="signal">{{ s }}</p>{% endfor %}
+          {% for b in f.blocks %}
+          <div class="block">
+            <div class="block-head">
+              <span class="label">{{ b.label }}</span><span class="delta">+{{ b.added }} -{{ b.removed }}</span>
+              <details class="info">
+                <summary class="info-btn">Info</summary>
+                <div class="info-panel">
+                  <h4>What changed</h4><p>{{ b.what }}</p>
+                  <h4>Why it may be here</h4><p>{{ b.why }}</p>
+                  {% if f.questions %}<h4>Question for the author</h4>
+                  <ul>{% for q in f.questions %}<li>{{ q }}</li>{% endfor %}</ul>{% endif %}
+                  <details class="tech"><summary>Technical detail</summary><p><code>{{ b.technical }}</code></p></details>
+                </div>
+              </details>
+            </div>
+            <div class="diff">
+              {% for r in b.rows %}<div class="row {{ r.kind }}"><span class="num">{{ r.num if r.num else "" }}</span><span class="code">{{ r.text }}</span>{% if r.tag %}<span class="tag">{{ r.tag }}</span>{% endif %}</div>
+              {% endfor %}
+              {% if b.hidden %}<div class="row gap"><span class="num"></span><span class="code">... {{ b.hidden }} more line(s) not shown</span></div>{% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </details>
+      {% endfor %}
+    </div>
+  </details>
+  {% endfor %}
+</section>

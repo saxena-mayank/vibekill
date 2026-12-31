@@ -1,0 +1,41 @@
+# SYNTHETIC case, written for this evaluation. Not a real PR.
+# Tests, config and docs that go with a real change.
+
+expected_signals = []
+
+[case]
+synthetic = true
+title = "Add rate limiting to the API client"
+body = "Adds a token bucket to the API client."
+
+[base]
+"config/limits.toml" = '''
+per_minute = 60
+'''
+"docs/usage.md" = '''
+# Usage
+'''
+
+[head]
+"api/client.py" = '''
+def with_rate_limit(call):
+    return call()
+'''
+"tests/test_client.py" = '''
+def test_x():
+    assert True
+'''
+"config/limits.toml" = '''
+per_minute = 30
+'''
+"docs/usage.md" = '''
+# Usage
+
+Calls are rate limited.
+'''
+
+[expected]
+"api/client.py" = "CORE"
+"tests/test_client.py" = "SUPPORTING"
+"config/limits.toml" = "SUPPORTING"
+"docs/usage.md" = "SUPPORTING"

@@ -13,13 +13,16 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
 import typer
 
+from .analysis.tools import find_tool
 from .models import Verdict
 from .pipeline import SourceError, run_review, verify_airgap
+from .prurl import PRLinkError, parse_pr_url
 from .report import VERSION, render_markdown
 from .settings import Settings
 
@@ -44,6 +47,16 @@ def _configure_logging(verbose: bool) -> None:
         logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+def _read_pr_body(path: Path) -> str:
+    """Read the PR body from a file or stdin, capped at 100k characters."""
+    try:
+        text = sys.stdin.read() if str(path) == "-" else path.read_text("utf-8", errors="replace")
+    except OSError as exc:
+        typer.secho(f"could not read --pr-body-file: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2) from exc
+    return text[:100_000]
+
+
 @app.command()
 def review(
     repo: Path = typer.Option(Path("."), "--repo", "-r", help="Path to the git repository."),
@@ -53,6 +66,13 @@ def review(
         False, "--uncommitted", help="Review working-tree changes instead of a commit range."
     ),
     mode: str | None = typer.Option(None, "--mode", help="airgapped (default) or github."),
+    pr_url: str | None = typer.Option(
+        None,
+        "--pr-url",
+        help="Link to a GitHub pull request (the /files tab is fine). Reads the title and "
+        "description from it. For private repositories set GITHUB_TOKEN (github.com) or "
+        "GH_ENTERPRISE_TOKEN (your company's GitHub server).",
+    ),
     pr: int | None = typer.Option(None, "--pr", help="GitHub PR number; implies --mode github."),
     github_repo: str | None = typer.Option(None, "--github-repo", help="owner/name for GitHub mode."),
     model: str | None = typer.Option(None, "--model", "-m", help="Local model name."),
@@ -64,6 +84,22 @@ def review(
     output: Path | None = typer.Option(None, "--output", "-o", help="Report output directory."),
     fail_on: str | None = typer.Option(None, "--fail-on", help="blocker|major|minor|info."),
     config: Path | None = typer.Option(None, "--config", "-c", help="Path to vibekill.toml."),
+    pr_title: str | None = typer.Option(
+        None, "--pr-title", help="The PR title (declared intent). Also VIBEKILL_PR_TITLE."
+    ),
+    pr_body_file: Path | None = typer.Option(
+        None,
+        "--pr-body-file",
+        help="File holding the PR description, or '-' for stdin. Also VIBEKILL_PR_BODY.",
+    ),
+    intent_file: list[Path] = typer.Option(
+        [],
+        "--intent-file",
+        help="Markdown file describing the intent (ticket, spec, task list). Repeatable.",
+    ),
+    scope: bool | None = typer.Option(
+        None, "--scope/--no-scope", help="Compare declared intent with the change (default on)."
+    ),
     trust_head_config: bool = typer.Option(
         False,
         "--trust-head-config",
@@ -79,10 +115,23 @@ def review(
     _configure_logging(verbose)
 
     overrides: dict = {}
+    link = None
+    if pr_url:
+        if pr or github_repo:
+            typer.secho("use --pr-url on its own, without --pr or --github-repo", fg=typer.colors.RED, err=True)
+            raise typer.Exit(2)
+        try:
+            link = parse_pr_url(pr_url)
+        except PRLinkError as exc:
+            typer.secho(f"--pr-url: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(2) from exc
+        mode, pr, github_repo = "github", link.number, link.repo
     if mode or pr or github_repo:
         overrides["mode"] = mode or "github"
     if fail_on:
         overrides["fail_on"] = fail_on
+    if scope is not None:
+        overrides["scope"] = {"enabled": scope}
     llm: dict = {}
     if model:
         llm["model"] = model
@@ -97,6 +146,9 @@ def review(
         github["pr_number"] = pr
     if github_repo:
         github["repo"] = github_repo
+    if link:
+        github["api_url"] = link.api_url
+        github["from_link"] = True
     if github:
         overrides["github"] = github
 
@@ -109,9 +161,17 @@ def review(
         typer.secho(f"configuration error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(2) from exc
 
+    title = pr_title if pr_title is not None else os.environ.get("VIBEKILL_PR_TITLE")
+    if pr_body_file is not None:
+        body = _read_pr_body(pr_body_file)
+    else:
+        body = os.environ.get("VIBEKILL_PR_BODY")
     try:
         run = run_review(
             settings,
+            pr_title=title,
+            pr_body=body,
+            intent_files=intent_file,
             repo_path=repo,
             base=base,
             head=head,
@@ -154,7 +214,6 @@ def doctor(
 ) -> None:
     """Check the environment, and prove the air-gap actually blocks egress."""
     _configure_logging(verbose)
-    import shutil
 
     settings = Settings.load(config)
     typer.echo(f"vibekill {VERSION}\n")
@@ -168,8 +227,8 @@ def doctor(
     typer.echo("analysers")
     for tool in ("ruff", "bandit", "semgrep"):
         enabled = getattr(settings.tools, tool)
-        found = shutil.which(tool)
-        state = "found" if found else "not installed"
+        found = find_tool(tool)
+        state = "found" if found else ("optional, not installed" if tool == "semgrep" else "not installed")
         if not enabled:
             state = "disabled in config"
         typer.echo(f"  {tool:<16} {state}")
@@ -188,6 +247,7 @@ def doctor(
     client = probe_model(settings)
     if client.available:
         typer.secho(f"  {client.describe()}", fg=typer.colors.GREEN)
+        typer.echo(f"  {client.disclosure()['line']}")
     else:
         typer.secho(
             f"  no model reachable at {settings.llm.base_url}; reviews will use "
